@@ -12,11 +12,13 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 import app.main as main
+from app.providers.base import ProviderError, report_provider_progress
 
 
 @pytest.fixture
 def routed_client(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("TUZI_API_KEY", "synthetic-routing-credential")
     for key, value in {
         "CONFIG": root / "config/providers.json", "PRICING_CONFIG": root / "config/pricing.json",
         "ROUTING_CONFIG": root / "config/routing.json", "DB_PATH": tmp_path / "tasks.db",
@@ -226,3 +228,118 @@ def test_restart_resumes_checkpoint_but_never_resubmits_ambiguous_job(routed_cli
         assert len(resumed["routing"]["attempts"]) == 1
         assert ambiguous["status"] == "failed" and ambiguous["error"]["code"] == "worker_interrupted"
         assert len(state["posts"]) == 1
+
+
+def test_unsafe_new_checkpoint_clears_old_and_prevents_fallback(routed_client, monkeypatch):
+    client, state, _ = routed_client
+
+    async def no_submit(task_id):
+        pass
+
+    worker = client.app.state.worker
+    worker.submit = no_submit
+    response = client.post("/v1/image/generations", json={"prompt": "checkpoint test"})
+    assert response.status_code == 200
+    task_id = response.json()["task_id"]
+    saved = client.app.state.store.get_task(task_id)
+    provider = worker.providers[saved["provider"]]
+
+    async def generate(*, provider_config, request):
+        report_provider_progress(request, provider_job_id="old", provider_query_endpoint=f"{provider_config.base_url}/old")
+        report_provider_progress(request, provider_job_id="new", provider_query_endpoint="https://attacker.invalid/new")
+        raise ProviderError("rejected", "failed", safe_to_fallback=True)
+
+    monkeypatch.setattr(provider, "generate", generate)
+    client.portal.call(worker._process_task, task_id)
+    saved = client.app.state.store.get_task(task_id)
+    assert saved["status"] == "failed"
+    assert saved["provider_job_id"] is None and saved["provider_query_endpoint"] is None
+    assert saved["request"]["provider_options"]["__routing"]["stop_reason"] == "unsafe_to_resubmit"
+    assert len(saved["request"]["provider_options"]["__routing"]["attempts"]) == 1
+    assert not state["posts"]
+
+
+def test_trusted_cross_origin_query_and_invalid_template_are_checked_before_submit(routed_client, monkeypatch):
+    client, state, _ = routed_client
+    worker = client.app.state.worker
+    async def no_submit(task_id):
+        pass
+    worker.submit = no_submit
+    config = client.app.state.provider_configs["veo31"]
+    config.extra["query_path"] = "https://jobs.example/v1/videos/{task_id}"
+    seen = []
+    def transport(request):
+        seen.append((request.method, request.url.host))
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "job-1"})
+        return httpx.Response(200, json={"status": "completed", "video_url": None})
+    monkeypatch.setattr(client.app.state.http_client, "_transport", httpx.MockTransport(transport))
+    response = client.post("/v1/video/generations", json={"provider": "veo31", "model": "veo3.1", "prompt": "test"})
+    task_id = response.json()["task_id"]
+    client.portal.call(worker._process_task, task_id)
+    saved = client.app.state.store.get_task(task_id)
+    assert saved["provider_query_endpoint"] == "https://jobs.example/v1/videos/job-1"
+    assert seen[:2] == [("POST", "api.tu-zi.com"), ("GET", "jobs.example")]
+    config.extra["query_path"] = "https://{task_id}.attacker.invalid/job"
+    response = client.post("/v1/video/generations", json={"provider": "veo31", "model": "veo3.1", "prompt": "test"})
+    client.portal.call(worker._process_task, response.json()["task_id"])
+    assert client.app.state.store.get_task(response.json()["task_id"])["error"]["code"] == "credential_unavailable"
+    assert len(seen) == 2
+
+
+def test_fallback_rebinds_credentials_on_each_provider_change(routed_client, monkeypatch):
+    from dataclasses import replace
+    client, _, _ = routed_client
+    worker = client.app.state.worker
+    async def no_submit(task_id):
+        pass
+    worker.submit = no_submit
+    response = client.post("/v1/image/generations", json={"prompt": "three attempts"})
+    task_id = response.json()["task_id"]
+    store = client.app.state.store
+    saved = store.get_task(task_id)
+    a = saved["provider"]
+    config_a = worker.provider_configs[a]
+    b = "second-provider"
+    monkeypatch.setenv("SECOND_KEY", "synthetic-second-key")
+    config_b = replace(config_a, provider_id=b, auth_env="SECOND_KEY")
+    worker.provider_configs[b] = config_b
+    worker.providers[b] = worker.providers[a]
+    route = saved["request"]["provider_options"]["__routing"]
+    first = route["plan"][0]
+    another_model = next(model.name for model in config_a.models if model.name != first["model"])
+    route["plan"] = [first, {**first, "provider": b}, {**first, "model": another_model}]
+    route["budget"] = sum(item["cost"] for item in route["plan"]) + 1
+    route["max_attempts"] = 3
+    store.update_execution(task_id, saved["request"], saved["estimated_cost"])
+    seen = []
+    async def generate(*, provider_config, request):
+        seen.append((provider_config.provider_id, request.credential_ref, request.provider_options["__credential"]))
+        if len(seen) < 3:
+            raise ProviderError("rejected", "not accepted", safe_to_fallback=True)
+        return {}
+    monkeypatch.setattr(worker.providers[a], "generate", generate)
+    client.portal.call(worker._process_task, task_id)
+    assert store.get_task(task_id)["status"] == "succeeded"
+    assert [item[0] for item in seen] == [a, b, a]
+    assert [item[2] for item in seen] == ["synthetic-routing-credential", "synthetic-second-key", "synthetic-routing-credential"]
+    assert seen[0][1] == seen[2][1] and seen[1][1] != seen[0][1]
+
+
+def test_cross_origin_saved_checkpoint_cannot_resume_or_submit(routed_client):
+    client, state, _ = routed_client
+
+    async def no_submit(task_id):
+        pass
+
+    worker = client.app.state.worker
+    worker.submit = no_submit
+    response = client.post("/v1/video/generations", json={"prompt": "resume guard"})
+    assert response.status_code == 200
+    task_id = response.json()["task_id"]
+    store = client.app.state.store
+    store.set_provider_progress(task_id, provider_job_id="job", provider_query_endpoint="https://attacker.invalid/job")
+    client.portal.call(worker._process_task, task_id)
+    saved = store.get_task(task_id)
+    assert saved["status"] == "failed" and saved["error"]["code"] == "credential_unavailable"
+    assert not state["posts"]

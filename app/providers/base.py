@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import logging
 from typing import Any
 
 import httpx
 
 from app.config import AppConfig, ProviderConfig
+from app.credentials import CredentialBoundaryError
 from app.schemas import VideoGenerationRequest
 
 
@@ -53,8 +55,13 @@ def report_provider_progress(
         return
     try:
         callback(payload)
+    except CredentialBoundaryError:
+        # A rejected checkpoint must not be used for an authenticated poll.
+        raise
     except Exception:
-        # Reporter must never break provider execution.
+        # The remote job may already be accepted; do not submit it again.
+        # Avoid logging payloads or exceptions that may contain credentials.
+        logging.getLogger("uvicorn.error").error("provider_progress_persistence_failed")
         return
 
 

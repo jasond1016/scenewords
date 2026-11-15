@@ -117,6 +117,8 @@ def _choose_endpoint(configured: str | None, override: Any, allow_override: bool
 def _resolve_auth_token(
     provider_config: ProviderConfig, provider_options: dict[str, Any]
 ) -> str | None:
+    if "__credential" in provider_options:
+        return provider_options["__credential"]
     explicit_token = provider_options.get("api_key")
     if isinstance(explicit_token, str) and explicit_token.strip():
         return explicit_token.strip()

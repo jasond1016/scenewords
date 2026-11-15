@@ -229,6 +229,75 @@ def test_should_retry_upload_failure_only_once_for_normal_profile() -> None:
     assert _should_retry_upload_failure(error=error, submit_request=aggressive_submit) is False
 
 
+def test_retry_checkpoint_is_reported_before_first_retry_poll(monkeypatch):
+    async def run():
+        progress = []
+        submits = iter([{"id": "first"}, {"id": "second"}])
+        config = ProviderConfig(
+            provider_id="test", display_name="Test", provider_type="tuzi_veo",
+            enabled=True, base_url="https://provider.test", api_path="/v1/videos",
+            auth_env=None, models=[], supports_custom_endpoint=False, extra={},
+        )
+        request = VideoGenerationRequest(
+            provider="test", model="test-model", operation="generate", prompt="test",
+            provider_options={"__provider_progress_reporter": progress.append},
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: pytest.fail("unexpected network request")
+        )) as client:
+            provider = PROVIDER_TYPE_REGISTRY["tuzi_veo"](load_app_config(), client)
+
+            async def submit(**kwargs):
+                return next(submits)
+
+            async def poll(**kwargs):
+                if kwargs["provider_job_id"] == "first":
+                    raise ProviderError("provider_job_failed", "failed", {"reason": "PUBLIC_ERROR_MINOR_UPLOAD"})
+                assert progress[-1]["provider_job_id"] == "second"
+                assert progress[-1]["provider_query_endpoint"].endswith("/second")
+                raise ProviderError("poll_failed", "simulated first retry poll failure")
+
+            monkeypatch.setattr(provider, "_submit", submit)
+            monkeypatch.setattr(provider, "_poll", poll)
+            with pytest.raises(ProviderError, match="simulated first retry poll failure"):
+                await provider.generate(config, request)
+
+    asyncio.run(run())
+
+
+def test_checkpoint_write_failure_does_not_resubmit_or_log_secrets(caplog):
+    async def run():
+        calls = []
+
+        def handler(request):
+            calls.append(request.method)
+            if request.method == "POST":
+                return httpx.Response(200, json={"id": "accepted-job"})
+            return httpx.Response(200, json={"status": "completed", "video_url": "https://media.test/result.mp4"})
+
+        def failed_checkpoint(payload):
+            raise RuntimeError("synthetic-secret")
+
+        config = ProviderConfig(
+            provider_id="test", display_name="Test", provider_type="tuzi_veo",
+            enabled=True, base_url="https://provider.test", api_path="/v1/videos",
+            auth_env=None, models=[], supports_custom_endpoint=False, extra={},
+        )
+        request = VideoGenerationRequest(
+            provider="test", model="test-model", operation="generate", prompt="test",
+            provider_options={"__provider_progress_reporter": failed_checkpoint},
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = PROVIDER_TYPE_REGISTRY["tuzi_veo"](load_app_config(), client)
+            result = await provider.generate(config, request)
+        assert result["provider_job_id"] == "accepted-job"
+        assert calls == ["POST", "GET"]
+
+    asyncio.run(run())
+    assert "provider_progress_persistence_failed" in caplog.text
+    assert "synthetic-secret" not in caplog.text
+
+
 @pytest.mark.parametrize("provider_type", ["tuzi_veo", "tuzi_sora"])
 @pytest.mark.parametrize("has_video_url", [True, False])
 @pytest.mark.parametrize("resume", [True, False])

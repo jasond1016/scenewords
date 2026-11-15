@@ -273,7 +273,7 @@ Provider 注册表位于 `app/providers/__init__.py` 的 `PROVIDER_TYPE_REGISTRY
 | `VIDEO_GATEWAY_BEARER_TOKEN` | _(空)_ | 网关鉴权 Token |
 | `VIDEO_GATEWAY_MAX_UPLOAD_MB` | `10` | 单文件上传大小限制 (MB) |
 | `VIDEO_GATEWAY_MAX_RECENT_TASKS` | `50` | 任务列表最大返回数 |
-| `VIDEO_GATEWAY_ALLOW_ENDPOINT_OVERRIDE` | `true` | 是否允许请求级覆盖 endpoint |
+| `VIDEO_GATEWAY_ALLOW_ENDPOINT_OVERRIDE` | `true` | 旧配置项；任务 API 不再接受请求级 endpoint 覆盖 |
 | `OPENAI_API_KEY` | — | OpenAI API Key |
 | `GOOGLE_API_KEY` | — | Google API Key |
 | `TUZI_API_KEY` | — | 兔子 API Key |

@@ -223,12 +223,19 @@ curl -X POST "http://127.0.0.1:8000/v1/video/generations" \
     "operation": "generate",
     "prompt": "cinematic drone shot of a snowy mountain at sunrise",
     "duration_sec": 4,
-    "resolution": "1280x720",
-    "provider_options": {
-      "api_key": "YOUR_API_KEY"
-    }
+    "resolution": "1280x720"
   }'
 ```
+
+### 上游凭证与旧请求迁移
+
+在服务端的 `config/providers.json`（或 `VIDEO_GATEWAY_CONFIG` 指定的配置）为每个 provider 配置 `auth_env`，再通过服务进程的环境提供对应密钥；例如默认 Tuzi 配置读取 `TUZI_API_KEY`。不要将密钥提交到 Git。`VIDEO_GATEWAY_BEARER_TOKEN` 是客户端访问网关的凭证，与上游密钥不同。
+
+新任务在入队时绑定所选 provider 的服务端凭证引用，执行、恢复及精确重试解析该引用；引用仅能匹配该 provider 已配置的凭证，不能选择任意环境变量。调用方通常无需传 `credential_ref`。配置引用变更或密钥不可用时安全失败，不自动换身份或重发；同一环境变量内的密钥轮换仍可能改变上游身份，操作员必须确保新凭证有权查询原任务。
+
+请求级 `api_key`、`auth_header`、自定义 `headers`、`extra_body`、上游 URL/path 及其他未支持的 `provider_options` 不再接受，无论 `VIDEO_GATEWAY_ALLOW_ENDPOINT_OVERRIDE` 的值如何。将上游地址和认证方式改为服务端 provider 配置；仍支持目录中允许的普通生成参数及远程参考。Vertex 的 `project`、`location` 可使用字母、数字、下划线和连字符。Tuzi 查询可使用服务端可信配置中的跨域 `query_path`，网关在提交前检查模板并仅向配置的来源认证查询；配置更改可能使旧 checkpoint 无法恢复。历史任务可查看，但带不安全旧选项的任务不再执行或重试，请创建新任务并使用服务端配置；不会自动清理旧数据库、备份或轮换密钥。结果中签名媒体 URL 用于访问媒体，仍可能包含敏感访问参数，应限制历史数据和链接的访问。
+
+请求检查和返回/上游回显脱敏涵盖当前已配置凭证的原文及常见 URL、Base64 编码，不能识别未知秘密或任意变形；不要在 prompt、自由文本或远程 URL 中放入秘密。旧数据可能包含已经失效或不再配置的凭证；上述保护不是历史数据清洗或全面防泄漏保证。
 
 ## Tuzi Veo/Sora 使用说明
 
@@ -255,11 +262,7 @@ curl -X POST "http://127.0.0.1:8000/v1/video/generations" \
 - `remix` 使用 `source_video_id` 调用 `/v1/videos/{video_id}/remix`。
 - `create_character` 使用 `model=sora-2-character` + `character_from_task`（无视频输出）。
 - Sora 返回结果时，网关优先使用查询接口中的 `video_url`；若缺失会自动尝试 `/content` 下载接口兜底。
-- 请求级可覆盖字段（`provider_options`）：
-  - `api_key`, `auth_header`
-  - `base_url`, `api_path`, `query_path`, `download_path`
-  - `submit_timeout_sec`, `timeout_sec`, `poll_interval_sec`, `download_timeout_sec`
-  - `extra_body`（透传 Tuzi 特定字段，按 multipart 表单发送）
+- `provider_options` 支持模型声明的生成参数和 `submit_timeout_sec`、`timeout_sec`、`poll_interval_sec`；认证及上游地址只由服务端配置。
 
 ## 注意事项
 

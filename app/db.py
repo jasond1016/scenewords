@@ -196,9 +196,12 @@ class TaskStore:
         provider_job_id: str | None = None,
         provider_status: str | None = None,
         provider_query_endpoint: str | None = None,
+        clear_checkpoint: bool = False,
     ) -> None:
         updates: list[str] = []
         params: list[Any] = []
+        if clear_checkpoint:
+            updates.extend(["provider_job_id = NULL", "provider_query_endpoint = NULL"])
         if isinstance(provider_job_id, str) and provider_job_id.strip():
             updates.append("provider_job_id = ?")
             params.append(provider_job_id.strip())

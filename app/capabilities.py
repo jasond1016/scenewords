@@ -20,6 +20,15 @@ class CapabilityValidationError(ValueError):
 def build_model_operations(
     provider_config: ProviderConfig, model_name: str
 ) -> list[ProviderModelOperationInfo]:
+    operations = _build_model_operations(provider_config, model_name)
+    for operation in operations:
+        operation.fields = [field for field in operation.fields if field.input_type != "password"]
+    return operations
+
+
+def _build_model_operations(
+    provider_config: ProviderConfig, model_name: str
+) -> list[ProviderModelOperationInfo]:
     provider_type = provider_config.provider_type
     model_duration_options = _model_duration_options(provider_config, model_name)
     timeout_default = _positive_number(
@@ -106,9 +115,9 @@ def apply_operation_defaults_and_validate(
             and field.options
         ):
             allowed_values = {option.value for option in field.options}
-            if str(value) not in allowed_values:
+            if str(value) not in allowed_values and value != field.default:
                 raise CapabilityValidationError(
-                    f"Unsupported value for {field.key}: {value}"
+                    f"Unsupported value for {field.key}"
                 )
     return operation.id
 

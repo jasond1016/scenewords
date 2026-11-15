@@ -17,6 +17,7 @@ class VideoGenerationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider: str = Field(default="", description="Legacy explicit provider; omit for smart routing")
     model: str = Field(default="", description="Legacy explicit model; omit for smart routing")
+    credential_ref: str | None = Field(default=None, description="Server-owned provider credential reference")
     resolution_tier: Literal["1k", "2k", "4k", "720p"] | None = None
     routing_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     operation: str | None = Field(default=None, description="Operation id for selected model")
@@ -62,6 +63,7 @@ class VideoTaskResponse(BaseModel):
 class VideoTaskDetail(VideoTaskResponse):
     operation: str | None = None
     image_context: ImageContext | None = None
+    credential_ref: str | None = None
     routing: dict[str, Any] | None = None
     provider_job_id: str | None = None
     provider_status: str | None = None

@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import random
+import re
 from datetime import datetime
 import mimetypes
 from pathlib import Path
@@ -17,8 +18,10 @@ from uuid import uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.capabilities import (
@@ -27,6 +30,10 @@ from app.capabilities import (
     build_model_operations,
 )
 from app.config import AppConfig, ProviderConfig, load_app_config, load_provider_configs
+from app.credentials import (
+    CredentialBoundaryError, configured_secrets, credential_ref, redact_credential, reject_configured_secrets,
+    validate_credential_ref, validate_provider_options,
+)
 from app.db import TaskStore
 from app.pricing import PricingCatalog
 from app.routing import RoutingConfig
@@ -94,6 +101,7 @@ TASK_SUMMARY_RESULT_KEYS = {
     "download_url",
     "local_image_urls",
     "image_urls",
+    "image_outputs",
     "thumbnail_url",
     "local_thumbnail_url",
     "poster_url",
@@ -141,6 +149,7 @@ def create_app() -> FastAPI:
             provider_configs=provider_configs,
             providers=providers_by_id,
             worker_count=20,
+            gateway_bearer_token=app_config.bearer_token,
         )
         await worker.start()
 
@@ -172,6 +181,17 @@ def create_app() -> FastAPI:
             await http_client.aclose()
 
     app = FastAPI(title="Video Gateway", version="0.1.0", lifespan=lifespan)
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError) -> Response:
+        if request.url.path not in {"/v1/image/generations", "/v1/video/generations"}:
+            return await request_validation_exception_handler(request, error)
+        known = set(VideoGenerationRequest.model_fields) | {"body", "mode", "task_id", "image_index"}
+        details = [{"loc": [part if isinstance(part, int) or part in known else "<field>"
+                            for part in item.get("loc", ())],
+                    "type": item.get("type", "invalid"), "msg": "Invalid request value"}
+                   for item in error.errors()]
+        return JSONResponse(status_code=422, content={"detail": details})
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -192,7 +212,6 @@ def create_app() -> FastAPI:
         app.state.inflight_requests[request_seq] = {
             "method": request.method,
             "path": request.url.path,
-            "query": request.url.query,
             "started_at": started_at,
             "client": (
                 f"{request.client.host}:{request.client.port}"
@@ -284,6 +303,15 @@ def create_app() -> FastAPI:
         for index, task in enumerate(queued_tasks, start=1):
             queue_map[task["task_id"]] = index
         return queue_map
+
+    def _redact_known(value: Any) -> Any:
+        for secret in configured_secrets(list(app.state.provider_configs.values()), app.state.config.bearer_token):
+            value = redact_credential(value, secret)
+        return value
+
+    def _public_detail(task: dict[str, Any], **kwargs: Any) -> VideoTaskDetail:
+        detail = _to_task_detail(task, **kwargs)
+        return VideoTaskDetail.model_validate(_redact_known(detail.model_dump()))
 
     def _validate_generation_payload(
         payload: VideoGenerationRequest,
@@ -422,18 +450,38 @@ def create_app() -> FastAPI:
     ) -> VideoTaskResponse:
         if any(key.startswith("__") for key in payload.provider_options):
             raise HTTPException(status_code=400, detail="Internal provider options cannot be supplied")
+        try:
+            validate_provider_options(payload.provider_options)
+            reject_configured_secrets(payload.model_dump(mode="json"), list(app.state.provider_configs.values()),
+                                      app.state.config.bearer_token)
+        except CredentialBoundaryError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         if bool(payload.provider) != bool(payload.model):
             raise HTTPException(status_code=400, detail="Supply both provider and model, or neither")
+        if payload.credential_ref is not None:
+            config = app.state.provider_configs.get(payload.provider)
+            if config is None:
+                raise HTTPException(status_code=400, detail="Credential reference is unavailable or not authorized")
+            try:
+                validate_credential_ref(config, payload.credential_ref)
+            except CredentialBoundaryError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
         await _resolve_image_context(payload, asset_type)
         if not payload.provider or smart_retry:
             try:
                 payload = app.state.routing_config.resolve(payload, asset_type, app.state.provider_configs, app.state.pricing_catalog)
             except ValueError as error:
                 raise HTTPException(status_code=400, detail=str(error)) from error
-        _, operation = _validate_generation_payload(
+        provider_config, operation = _validate_generation_payload(
             payload,
             allowed_provider_types=allowed_provider_types,
         )
+        if payload.credential_ref is None:
+            payload.credential_ref = credential_ref(provider_config)
+        try:
+            validate_credential_ref(provider_config, payload.credential_ref)
+        except CredentialBoundaryError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         _resolve_uploaded_files(
             request_payload=payload,
             operation=operation,
@@ -441,6 +489,11 @@ def create_app() -> FastAPI:
             app_config=app.state.config,
         )
         _apply_orientation_mode_to_resolution(payload)
+        try:
+            reject_configured_secrets(payload.model_dump(mode="json"), list(app.state.provider_configs.values()),
+                                      app.state.config.bearer_token)
+        except CredentialBoundaryError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         if prepare_lineage:
             scene_id, generation_id, parent_task_id = _prepare_generation_lineage(
                 payload,
@@ -493,11 +546,19 @@ def create_app() -> FastAPI:
         route = stored.get("provider_options", {}).get("__routing")
         source = route["intent"] if route and retry.routing_mode == "auto" else stored
         payload = VideoGenerationRequest.model_validate(source)
+        public_options = {key: value for key, value in payload.provider_options.items() if not key.startswith("__")}
+        try:
+            stored_options = stored.get("provider_options") or {}
+            validate_provider_options({key: value for key, value in stored_options.items() if not key.startswith("__")})
+            validate_provider_options(public_options)
+            reject_configured_secrets(public_options, list(app.state.provider_configs.values()))
+        except CredentialBoundaryError as error:
+            raise HTTPException(status_code=400, detail="Legacy task contains unsupported or unsafe options; create a new task") from error
         if not payload.resolution_tier:
             rule = next((r for r in app.state.routing_config.models if r.provider == task["provider"] and r.model == task["model"]), None)
             if rule and len(rule.tiers) == 1:
                 payload.resolution_tier = rule.tiers[0]
-        payload.provider_options = _strip_internal_provider_options(payload.provider_options)
+        payload.provider_options = public_options
         if retry.prompt is not None:
             payload.prompt = retry.prompt
         if retry.retry_mode == "new_seed":
@@ -509,6 +570,7 @@ def create_app() -> FastAPI:
             payload.provider, payload.model = task["provider"], task["model"]
         else:
             payload.provider = payload.model = ""
+            payload.credential_ref = None
         if task.get("generation_id"):
             payload.scene_id = task.get("scene_id")
             payload.generation_id = task["generation_id"]
@@ -554,7 +616,7 @@ def create_app() -> FastAPI:
             app.state.worker.cancel(task_id)
             app.state.store.set_canceled(task_id)
             task = app.state.store.get_task(task_id)
-        return _to_task_detail(task, queue_map=_build_queue_position_map(asset_type="video"))
+        return _public_detail(task, queue_map=_build_queue_position_map(asset_type="video"))
 
     @app.delete(
         "/v1/video/tasks/{task_id}",
@@ -589,7 +651,7 @@ def create_app() -> FastAPI:
             offset=bounded_offset,
         )
         queue_map = _build_queue_position_map(asset_type="video")
-        return [_to_task_detail(task, queue_map=queue_map, view=view) for task in tasks]
+        return [_public_detail(task, queue_map=queue_map, view=view) for task in tasks]
 
     @app.get("/v1/video/tasks/{task_id}", response_model=VideoTaskDetail)
     async def get_video_task(
@@ -601,7 +663,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="Task not found") from error
         if task.get("asset_type", "video") != "video":
             raise HTTPException(status_code=404, detail="Task not found")
-        return _to_task_detail(task, queue_map=_build_queue_position_map(asset_type="video"))
+        return _public_detail(task, queue_map=_build_queue_position_map(asset_type="video"))
 
     @app.get("/v1/pricing", response_model=PricingCatalogResponse)
     async def get_pricing(_: None = Depends(require_auth)) -> PricingCatalogResponse:
@@ -657,9 +719,12 @@ def create_app() -> FastAPI:
         if task["status"] != "succeeded":
             raise HTTPException(
                 status_code=409,
-                detail={"status": task["status"], "error": task["error"]},
+                detail={"status": task["status"], "error": _public_detail(task).error},
             )
-        return {"task_id": task_id, "result": task["result"]}
+        result = task["result"]
+        if _has_unsafe_legacy_options(task):
+            result = _summarize_task_result_payload(result)
+        return {"task_id": task_id, "result": _redact_known(result)}
 
     @app.post("/v1/image/generations", response_model=VideoTaskResponse)
     async def create_image_task(
@@ -700,7 +765,7 @@ def create_app() -> FastAPI:
             app.state.worker.cancel(task_id)
             app.state.store.set_canceled(task_id)
             task = app.state.store.get_task(task_id)
-        return _to_task_detail(task, queue_map=_build_queue_position_map(asset_type="image"))
+        return _public_detail(task, queue_map=_build_queue_position_map(asset_type="image"))
 
     @app.delete(
         "/v1/image/tasks/{task_id}",
@@ -735,7 +800,7 @@ def create_app() -> FastAPI:
             offset=bounded_offset,
         )
         queue_map = _build_queue_position_map(asset_type="image")
-        return [_to_task_detail(task, queue_map=queue_map, view=view) for task in tasks]
+        return [_public_detail(task, queue_map=queue_map, view=view) for task in tasks]
 
     @app.get("/v1/image/tasks/{task_id}", response_model=VideoTaskDetail)
     async def get_image_task(
@@ -747,7 +812,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="Task not found") from error
         if task.get("asset_type", "video") != "image":
             raise HTTPException(status_code=404, detail="Task not found")
-        return _to_task_detail(task, queue_map=_build_queue_position_map(asset_type="image"))
+        return _public_detail(task, queue_map=_build_queue_position_map(asset_type="image"))
 
     @app.get("/v1/image/tasks/{task_id}/result")
     async def get_image_result(
@@ -763,9 +828,12 @@ def create_app() -> FastAPI:
         if task["status"] != "succeeded":
             raise HTTPException(
                 status_code=409,
-                detail={"status": task["status"], "error": task["error"]},
+                detail={"status": task["status"], "error": _public_detail(task).error},
             )
-        return {"task_id": task_id, "result": task["result"]}
+        result = task["result"]
+        if _has_unsafe_legacy_options(task):
+            result = _summarize_task_result_payload(result)
+        return {"task_id": task_id, "result": _redact_known(result)}
 
     async def _archive_image_output_as_file(
         task_id: str, image_index: int
@@ -787,9 +855,9 @@ def create_app() -> FastAPI:
         local_resolve_ms = 0.0
         mime_guess_ms = 0.0
         local_resolve_started = perf_counter()
-        local_image_urls = result.get("local_image_urls")
-        if isinstance(local_image_urls, list) and image_index < len(local_image_urls):
-            image_url = local_image_urls[image_index]
+        output = next((item for item in _image_outputs(result, task_id) if item["index"] == image_index), None)
+        image_url = output.get("local_url") if output else None
+        if image_url:
             expected_prefix = f"/v1/assets/{task_id}/"
             if isinstance(image_url, str) and image_url.startswith(expected_prefix):
                 filename = image_url.removeprefix(expected_prefix).split("?", 1)[0]
@@ -815,10 +883,9 @@ def create_app() -> FastAPI:
 
         if file_bytes is None or mime_type is None:
             local_resolve_ms = (perf_counter() - local_resolve_started) * 1000
-            remote_image_urls = _extract_result_image_urls(result)
-            if image_index >= len(remote_image_urls):
+            source_url = output.get("url") if output else None
+            if not isinstance(source_url, str) or not source_url:
                 raise HTTPException(status_code=400, detail="Image result not found")
-            source_url = remote_image_urls[image_index]
             source_started = perf_counter()
             response: httpx.Response | None = None
             for attempt in range(2):
@@ -832,9 +899,8 @@ def create_app() -> FastAPI:
                     if attempt == 0:
                         continue
                     LOGGER.warning(
-                        "Failed to recover remote image output for task %s: %s",
+                        "Failed to recover remote image output for task %s",
                         task_id,
-                        error,
                     )
                     ARCHIVE_LOGGER.info(
                         "reuse_file_import task_id=%s image_index=%d source=remote_url "
@@ -1218,7 +1284,7 @@ def create_app() -> FastAPI:
                     asset_type=generation["asset_type"],
                     created_at=_as_datetime(generation["created_at"]),
                     versions=[
-                        _to_task_detail(version) for version in generation["versions"]
+                        _public_detail(version) for version in generation["versions"]
                     ],
                 )
                 for generation in generations
@@ -1577,14 +1643,50 @@ def _extract_result_image_urls(result: dict[str, Any]) -> list[str]:
             url = item.get("url")
             if isinstance(url, str) and url.strip():
                 urls.append(url.strip())
+    if not urls:
+        for key in ("url", "download_url"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip():
+                urls.append(value.strip())
     return list(dict.fromkeys(urls))
+
+
+def _image_outputs(result: dict[str, Any], task_id: str) -> list[dict[str, Any]]:
+    """Map original output indices; legacy archives use their numbered filenames."""
+    stored = result.get("image_outputs")
+    if isinstance(stored, list):
+        return [item for item in stored if isinstance(item, dict) and isinstance(item.get("index"), int)]
+
+    outputs = {i: {"index": i, "url": url, "local_url": None}
+               for i, url in enumerate(_extract_result_image_urls(result))}
+    local_urls = result.get("local_image_urls")
+    if not isinstance(local_urls, list):
+        return list(outputs.values())
+    numbered: list[tuple[int, str]] = []
+    prefix = f"/v1/assets/{task_id}/"
+    for url in local_urls:
+        if not isinstance(url, str) or not url.startswith(prefix):
+            continue
+        filename = url.removeprefix(prefix).split("?", 1)[0]
+        match = re.fullmatch(r"image_(\d+)\.(?:png|jpe?g|webp|gif)", filename, re.IGNORECASE)
+        if match:
+            numbered.append((int(match.group(1)), url))
+    # The worker has always used one-based filenames; accept older zero-based
+    # archives when their first filename explicitly establishes that scheme.
+    offset = 0 if any(index == 0 for index, _ in numbered) else 1
+    for number, url in numbered:
+        index = number - offset
+        if index < 0:
+            continue
+        outputs.setdefault(index, {"index": index, "url": None, "local_url": None})["local_url"] = url
+    return [outputs[index] for index in sorted(outputs)]
 
 
 def _has_image_output(task: dict[str, Any], image_index: int, config: AppConfig) -> bool:
     result = task.get("result") or {}
-    local_urls = result.get("local_image_urls")
-    if isinstance(local_urls, list) and image_index < len(local_urls):
-        url = local_urls[image_index]
+    output = next((item for item in _image_outputs(result, task["task_id"]) if item["index"] == image_index), None)
+    if output:
+        url = output.get("local_url")
         prefix = f"/v1/assets/{task['task_id']}/"
         if isinstance(url, str) and url.startswith(prefix):
             filename = url.removeprefix(prefix).split("?", 1)[0]
@@ -1592,7 +1694,7 @@ def _has_image_output(task: dict[str, Any], image_index: int, config: AppConfig)
                     and mimetypes.guess_type(filename)[0] in ALLOWED_IMAGE_MIME_TYPES
                     and (config.output_dir / "assets" / task["task_id"] / filename).is_file()):
                 return True
-    return image_index < len(_extract_result_image_urls(result))
+    return bool(output and output.get("url"))
 
 
 def _delete_archived_assets(output_dir: Path, task_id: str) -> None:
@@ -1695,11 +1797,17 @@ def _to_task_detail(
 ) -> VideoTaskDetail:
     request_payload = task.get("request") or {}
     provider_options = request_payload.get("provider_options")
-    safe_provider_options = (
-        _strip_internal_provider_options(provider_options)
-        if isinstance(provider_options, dict)
-        else {}
-    )
+    safe_provider_options: dict[str, Any] = {}
+    if isinstance(provider_options, dict):
+        for key, value in provider_options.items():
+            if key.startswith("__"):
+                continue
+            try:
+                validate_provider_options({key: value})
+            except CredentialBoundaryError:
+                continue
+            safe_provider_options[key] = value
+    legacy = _has_unsafe_legacy_options(task)
     cost_source = task.get("cost_source") or "unknown"
     if cost_source not in {"provider_api", "local_config", "unknown"}:
         cost_source = "unknown"
@@ -1708,9 +1816,15 @@ def _to_task_detail(
         queue_position = queue_map.get(task["task_id"])
     result_payload = task["result"]
     error_payload = task["error"]
-    if view == TASK_LIST_VIEW_SUMMARY:
+    if task.get("asset_type") == "image" and isinstance(result_payload, dict):
+        outputs = _image_outputs(result_payload, task["task_id"])
+        if outputs or "image_outputs" in result_payload:
+            result_payload = {**result_payload, "image_outputs": outputs}
+    if view == TASK_LIST_VIEW_SUMMARY or legacy:
         result_payload = _summarize_task_result_payload(result_payload)
         error_payload = _summarize_task_error_payload(error_payload)
+        if legacy and error_payload:
+            error_payload = {"code": "legacy_task_error", "message": "Historical task failed"}
 
     return VideoTaskDetail(
         task_id=task["task_id"],
@@ -1725,10 +1839,11 @@ def _to_task_detail(
         version_number=task.get("version_number"),
         operation=task.get("operation") or request_payload.get("operation"),
         image_context=request_payload.get("image_context"),
-        routing=provider_options.get("__routing") if isinstance(provider_options, dict) else None,
+        credential_ref=request_payload.get("credential_ref"),
+        routing=provider_options.get("__routing") if isinstance(provider_options, dict) and not legacy else None,
         provider_job_id=task.get("provider_job_id"),
         provider_status=task.get("provider_status"),
-        provider_query_endpoint=task.get("provider_query_endpoint"),
+        provider_query_endpoint=None,
         prompt=task["prompt"],
         negative_prompt=request_payload.get("negative_prompt"),
         duration_sec=request_payload.get("duration_sec"),
@@ -1776,6 +1891,19 @@ def _summarize_task_result_payload(payload: Any) -> dict[str, Any] | None:
     return summarized or None
 
 
+def _has_unsafe_legacy_options(task: dict[str, Any]) -> bool:
+    request = task.get("request") or {}
+    options = request.get("provider_options") or {}
+    try:
+        validate_provider_options({key: value for key, value in options.items() if not key.startswith("__")})
+        routing = options.get("__routing")
+        if isinstance(routing, dict) and isinstance(routing.get("intent"), dict):
+            validate_provider_options(routing["intent"].get("provider_options") or {})
+    except (CredentialBoundaryError, AttributeError, TypeError):
+        return True
+    return False
+
+
 def _summarize_task_error_payload(payload: Any) -> dict[str, Any] | None:
     if not isinstance(payload, dict):
         return None
@@ -1785,18 +1913,6 @@ def _summarize_task_error_payload(payload: Any) -> dict[str, Any] | None:
         if value is not None:
             summarized[key] = value
     return summarized or None
-
-
-def _strip_internal_provider_options(options: dict[str, Any]) -> dict[str, Any]:
-    safe_options: dict[str, Any] = {}
-    for key, value in options.items():
-        normalized = key.strip().lower()
-        if key.startswith("__"):
-            continue
-        if "api_key" in normalized or "token" in normalized or "secret" in normalized:
-            continue
-        safe_options[key] = value
-    return safe_options
 
 
 def _as_datetime(value: datetime | str) -> datetime:
@@ -1840,13 +1956,11 @@ def _log_inflight_requests_snapshot(app: FastAPI, *, context: str, limit: int = 
     for request_id, entry in list(inflight.items())[:limit]:
         age_sec = max(0.0, now - float(entry.get("started_at", now)))
         path = entry.get("path", "")
-        query = entry.get("query", "")
-        path_with_query = f"{path}?{query}" if query else path
         LOGGER.warning(
             "inflight seq=%s method=%s path=%s age_sec=%.3f client=%s",
             request_id,
             entry.get("method", "?"),
-            path_with_query,
+            path,
             age_sec,
             entry.get("client", "unknown"),
         )

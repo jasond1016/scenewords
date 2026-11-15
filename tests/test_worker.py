@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 import app.worker as worker_module
+import pytest
 from PIL import Image
 
 from app.config import AppConfig, ProviderConfig, ProviderModelConfig
@@ -224,6 +225,35 @@ def test_worker_skips_canceled_and_deleted_tasks_before_generation(tmp_path: Pat
     asyncio.run(_run())
 
 
+def test_invalid_persisted_request_does_not_stop_worker(tmp_path: Path) -> None:
+    async def run() -> None:
+        store = TaskStore(tmp_path / "tasks.db")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(404, request=request)
+        )) as client:
+            provider = _StaticResultProvider(
+                app_config=_build_app_config(tmp_path), http_client=client, result_payload={},
+            )
+            worker = TaskWorker(store, {"demo_provider": _build_provider_config()}, {"demo_provider": provider})
+            bad = _seed_task(store)
+            good = _seed_task(store)
+            store.update_execution(bad, {
+                "provider": "demo_provider", "model": "demo-model", "prompt": "bad", "fps": 0,
+            }, 0)
+            await worker.start()
+            try:
+                await worker.submit(bad)
+                await worker.submit(good)
+                await _wait_for_status(store, task_id=bad, expected="failed")
+                await _wait_for_status(store, task_id=good, expected="succeeded")
+                worker.cancel(good)
+                assert good not in worker._canceled_task_ids
+            finally:
+                await worker.stop()
+
+    asyncio.run(run())
+
+
 def test_archives_image_results_with_stable_local_urls(tmp_path: Path) -> None:
     async def _run() -> None:
         store = TaskStore(tmp_path / "tasks.db")
@@ -288,6 +318,74 @@ def test_archives_image_results_with_stable_local_urls(tmp_path: Path) -> None:
             await http_client.aclose()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("failed_index", [0, 1, 2])
+def test_image_archive_retains_original_indices_when_download_fails(tmp_path, monkeypatch, failed_index):
+    async def download(*, index, **kwargs):
+        return None if index == failed_index else f"/v1/assets/task/image_{index + 1}.png"
+
+    monkeypatch.setattr(worker_module, "_download_media_to_local", download)
+    provider = _StaticResultProvider(
+        app_config=_build_app_config(tmp_path), http_client=None, result_payload={}
+    )
+    urls = [f"https://example.test/{index}.png" for index in range(3)]
+    result = asyncio.run(worker_module._archive_result_assets(
+        task_id="task", asset_type="image", result={"image_urls": urls}, provider=provider
+    ))
+    assert result["image_outputs"] == [
+        {"index": index, "url": url,
+         "local_url": None if index == failed_index else f"/v1/assets/task/image_{index + 1}.png"}
+        for index, url in enumerate(urls)
+    ]
+    assert len(result["local_image_urls"]) == 2  # Legacy clients retain their original field.
+
+
+def test_image_archive_maps_mixed_and_failed_base64_outputs(tmp_path, monkeypatch):
+    async def download(**kwargs):
+        return None
+
+    monkeypatch.setattr(worker_module, "_download_media_to_local", download)
+    provider = _StaticResultProvider(
+        app_config=_build_app_config(tmp_path), http_client=None, result_payload={}
+    )
+    result = asyncio.run(worker_module._archive_result_assets(
+        task_id="task", asset_type="image", provider=provider,
+        result={"image_urls": ["https://example.test/a.png"], "images": [
+            {"b64_json": "invalid!"}, {"b64_json": base64.b64encode(b"third").decode()}
+        ]},
+    ))
+    assert result["image_outputs"] == [
+        {"index": 0, "url": "https://example.test/a.png", "local_url": None},
+        {"index": 1, "url": None, "local_url": None},
+        {"index": 2, "url": None, "local_url": "/v1/assets/task/image_3.png"},
+    ]
+    assert (tmp_path / "outputs/assets/task/image_3.png").read_bytes() == b"third"
+
+
+def test_image_archive_preserves_mixed_order_from_provider_images(tmp_path, monkeypatch):
+    async def download(**kwargs):
+        return None
+
+    monkeypatch.setattr(worker_module, "_download_media_to_local", download)
+    provider = _StaticResultProvider(
+        app_config=_build_app_config(tmp_path), http_client=None, result_payload={}
+    )
+    result = asyncio.run(worker_module._archive_result_assets(
+        task_id="task", asset_type="image", provider=provider,
+        result={"image_urls": ["https://example.test/second.png"], "images": [
+            {"b64_json": base64.b64encode(b"first").decode()},
+            {"url": "https://example.test/second.png"},
+            {"b64_json": base64.b64encode(b"third").decode()},
+        ]},
+    ))
+    assert result["image_outputs"] == [
+        {"index": 0, "url": None, "local_url": "/v1/assets/task/image_1.png"},
+        {"index": 1, "url": "https://example.test/second.png", "local_url": None},
+        {"index": 2, "url": None, "local_url": "/v1/assets/task/image_3.png"},
+    ]
+    assert (tmp_path / "outputs/assets/task/image_1.png").read_bytes() == b"first"
+    assert (tmp_path / "outputs/assets/task/image_3.png").read_bytes() == b"third"
 
 
 def test_archives_base64_image_using_requested_output_format(tmp_path: Path) -> None:

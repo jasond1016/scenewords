@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
@@ -1086,7 +1088,7 @@ def test_unavailable_history_and_restart(client_factory, asset_type, missing) ->
                                             provider_query_endpoint="https://example.com/job")
             response = client.get(f"/v1/{asset_type}/tasks/{task_id}")
             assert response.status_code == 200
-            assert response.json()["result"] == result
+            assert response.json()["result"] == {"video_url": result["video_url"]}
             retry = client.post(f"/v1/{asset_type}/tasks/{task_id}/retry", json={})
             assert retry.status_code == 503
             assert "unavailable" in retry.json()["detail"]
@@ -1185,8 +1187,8 @@ def test_retired_models_unavailable_without_losing_history(
         request = {"provider": provider, "model": model, "prompt": "historical",
                    "provider_options": {"legacy_option": "original"}}
         response = client.post(f"/v1/{asset_type}/generations", json=request)
-        assert response.status_code == 503
-        assert "unavailable" in response.json()["detail"]
+        assert response.status_code == 400
+        assert "unsafe" in response.json()["detail"]
         assert client.get(f"/v1/{asset_type}/tasks").json() == []
 
         if asset_type == "image":
@@ -1196,8 +1198,8 @@ def test_retired_models_unavailable_without_losing_history(
             for options in ({"model": model}, {"extra_body": {"model": model}}):
                 overridden = {**request, "model": "gpt-image-2.5", "provider_options": options}
                 response = client.post("/v1/image/generations", json=overridden)
-                assert response.status_code == 503
-                assert "unavailable" in response.json()["detail"]
+                assert response.status_code == 400
+                assert "unsafe" in response.json()["detail"]
             assert client.get("/v1/image/tasks").json() == []
 
         store = client.app.state.store
@@ -1211,8 +1213,13 @@ def test_retired_models_unavailable_without_losing_history(
         detail = client.get(f"/v1/{asset_type}/tasks/{task_id}")
         assert detail.status_code == 200
         assert detail.json()["model"] == model
-        assert detail.json()["result"] == result
-        assert detail.json()["provider_options"] == request["provider_options"]
+        returned_result = detail.json()["result"]
+        if asset_type == "image":
+            assert returned_result.pop("image_outputs") == [
+                {"index": 0, "url": "https://example.com/original.png", "local_url": None}
+            ]
+        assert returned_result == result
+        assert detail.json()["provider_options"] == {}
         assert client.get(f"/v1/{asset_type}/tasks/{task_id}/result").status_code == 200
         retry = client.post(f"/v1/{asset_type}/tasks/{task_id}/retry", json={})
         assert retry.status_code == 503
@@ -1222,7 +1229,8 @@ def test_retired_models_unavailable_without_losing_history(
 
 
 @pytest.fixture
-def context_client(client_factory):
+def context_client(client_factory, monkeypatch):
+    monkeypatch.setenv("DEMO_API_KEY", "synthetic-context-credential")
     with client_factory() as client:
         async def no_submit(task_id):
             pass
@@ -1277,6 +1285,69 @@ def _context_submit(client, scene_id=None, **overrides):
     })
     assert response.status_code == 200, response.text
     return client.get(f"/v1/image/tasks/{response.json()['task_id']}").json()
+
+
+def test_sparse_legacy_outputs_keep_original_identity_across_api_and_context(context_client, monkeypatch):
+    client = context_client
+    scene = _context_scene(client)
+    source = _context_task(client, scene, outputs=0)
+    task_id = source["task_id"]
+    archive = client.app.state.config.output_dir / "assets" / task_id
+    (archive / "image_2.png").write_bytes(b"local-second")
+    urls = ["https://cdn.example/first.png", "https://cdn.example/second.png"]
+    client.app.state.store.set_result(task_id, {
+        "image_urls": urls,
+        "local_image_urls": [f"/v1/assets/{task_id}/image_2.png"],
+    })
+    expected = [
+        {"index": 0, "url": urls[0], "local_url": None},
+        {"index": 1, "url": urls[1], "local_url": f"/v1/assets/{task_id}/image_2.png"},
+    ]
+    assert client.get(f"/v1/image/tasks/{task_id}").json()["result"]["image_outputs"] == expected
+    summary = client.get("/v1/image/tasks?view=summary").json()
+    assert next(task for task in summary if task["task_id"] == task_id)["result"]["image_outputs"] == expected
+
+    async def fetch(url, **kwargs):
+        return httpx.Response(200, content={urls[0]: b"remote-first", urls[1]: b"remote-second"}[url],
+                              headers={"content-type": "image/png"})
+
+    monkeypatch.setattr(client.app.state.http_client, "get", fetch)
+    first = _context_submit(client, scene, image_context={"mode": "selected", "task_id": task_id, "image_index": 0})
+    assert client.get(f"/v1/files/{first['provider_options']['image_file_ids'][0]}").content == b"remote-first"
+    latest = _context_submit(client, scene)
+    assert latest["image_context"]["image_index"] == 0
+    assert client.get(f"/v1/files/{latest['provider_options']['image_file_ids'][0]}").content == b"remote-first"
+    second = _context_submit(client, scene, image_context={"mode": "selected", "task_id": task_id, "image_index": 1})
+    assert client.get(f"/v1/files/{second['provider_options']['image_file_ids'][0]}").content == b"local-second"
+    (archive / "image_2.png").unlink()
+    recovered = _context_submit(client, scene, image_context={"mode": "selected", "task_id": task_id, "image_index": 1})
+    assert client.get(f"/v1/files/{recovered['provider_options']['image_file_ids'][0]}").content == b"remote-second"
+
+
+def test_legacy_gif_archive_remains_available_in_task_details(context_client):
+    client = context_client
+    source = _context_task(client, _context_scene(client), outputs=0)
+    task_id = source["task_id"]
+    local = f"/v1/assets/{task_id}/image_1.gif"
+    archive = client.app.state.config.output_dir / "assets" / task_id / "image_1.gif"
+    archive.write_bytes(b"GIF89a")
+    client.app.state.store.set_result(task_id, {
+        "image_urls": ["https://expired.invalid/image.gif"], "local_image_urls": [local],
+    })
+    for suffix in ("", "?view=summary"):
+        result = client.get(f"/v1/image/tasks/{task_id}{suffix}").json()["result"]
+        assert result["image_outputs"] == [{"index": 0, "url": "https://expired.invalid/image.gif", "local_url": local}]
+    assert client.get(local).content == b"GIF89a"
+
+
+def test_legacy_image_mapping_never_guesses_unrecognized_filenames():
+    task_id = "legacy"
+    result = {"image_urls": ["https://cdn.example/a.png", "https://cdn.example/b.png"],
+              "local_image_urls": [f"/v1/assets/{task_id}/custom.png"]}
+    assert app_main._image_outputs(result, task_id) == [
+        {"index": 0, "url": "https://cdn.example/a.png", "local_url": None},
+        {"index": 1, "url": "https://cdn.example/b.png", "local_url": None},
+    ]
 
 
 def test_image_context_latest_deterministic_ignores_unfinished_and_pins_lineage(context_client):
@@ -1478,3 +1549,204 @@ def test_image_context_invalid_selection_fails_without_enqueue(context_client, c
     assert response.status_code == status
     assert len(client.get("/v1/image/tasks").json()) == 1
     assert not list(client.app.state.config.upload_dir.iterdir())
+
+
+def test_legacy_nested_credentials_are_hidden_and_cannot_be_retried(client_factory):
+    with client_factory() as client:
+        async def no_submit(task_id):
+            pass
+
+        client.app.state.worker.submit = no_submit
+        options = {
+            "headers": {"Authorization": "synthetic-auth", "X-Api-Key": "synthetic-key", "Accept": "application/json"},
+            "nested": [{"client_secret": "synthetic-secret", "quality": "high", "max_tokens": 200}],
+        }
+        store = client.app.state.store
+        store.create_task(
+            task_id="redaction-test", provider="demo_provider", model="demo-model",
+            operation="generate", prompt="test", request_payload={"provider": "demo_provider", "model": "demo-model",
+                "operation": "generate", "prompt": "test", "provider_options": options},
+        )
+        for suffix in ("", "?view=summary"):
+            response = client.get(f"/v1/video/tasks/redaction-test{suffix}")
+            assert response.status_code == 200
+            assert response.json()["provider_options"] == {}
+            assert "synthetic-" not in response.text
+        assert store.get_task("redaction-test")["request"]["provider_options"] == options
+        retry = client.post("/v1/video/tasks/redaction-test/retry", json={"routing_mode": "exact"})
+        assert retry.status_code == 400
+        assert "synthetic-" not in retry.text
+        assert len(client.get("/v1/video/tasks").json()) == 1
+
+
+def test_server_credential_reference_execution_retry_and_rejection(client_factory, monkeypatch):
+    secret = "synthetic-server/credential+483726"
+    monkeypatch.setenv("DEMO_API_KEY", secret)
+    encoded = base64.b64encode(secret.encode()).decode()
+    escaped = quote(secret, safe="")
+    with client_factory() as client:
+        async def no_submit(task_id):
+            pass
+
+        client.app.state.worker.submit = no_submit
+        payload = {"provider": "demo_provider", "model": "demo-model", "prompt": "test"}
+        for options in (
+            {"api_key": secret}, {"headers": {"X-Custom": secret}},
+            {"extra_body": {"nested": {"random": secret}}},
+            {"quality": {"nested": secret}}, {"user": secret},
+            {"user": encoded}, {"image": f"https://example.invalid/{escaped.replace('%2F', '%2f')}"},
+            {"base_url": "https://attacker.invalid"},
+            {"remix_path": "https://attacker.invalid"},
+        ):
+            response = client.post("/v1/video/generations", json={**payload, "provider_options": options})
+            assert response.status_code == 400
+            assert secret not in response.text
+        for field, value in (("prompt", secret), ("negative_prompt", encoded)):
+            response = client.post("/v1/video/generations", json={**payload, field: value})
+            assert response.status_code == 400
+            assert secret not in response.text and encoded not in response.text
+        for reference in ("provider:other:env:DEMO_API_KEY", "provider:demo_provider:env:OTHER_KEY"):
+            response = client.post("/v1/video/generations", json={**payload, "credential_ref": reference})
+            assert response.status_code == 400
+        response = client.post("/v1/video/generations", json={**payload, "provider_options": secret})
+        assert response.status_code == 422
+        assert secret not in response.text
+        assert client.get("/v1/video/tasks").json() == []
+
+        response = client.post("/v1/video/generations", json={**payload, "provider_options": {"timeout_sec": 120}})
+        assert response.status_code == 200
+        task_id = response.json()["task_id"]
+        store = client.app.state.store
+        snapshot = store.get_task(task_id)["request"]
+        assert snapshot["credential_ref"] == "provider:demo_provider:env:DEMO_API_KEY"
+        assert secret not in json.dumps(snapshot)
+        seen = []
+        state = {"fail": False}
+
+        def transport(request):
+            assert request.url.host == "example.com"
+            seen.append(request.headers.get("Authorization"))
+            if state["fail"]:
+                return httpx.Response(401, json={"error": {"message": secret, "encoded": encoded, "escaped": escaped}})
+            return httpx.Response(200, json={"id": "mock-job", "echo": secret, "encoded": encoded,
+                                             "escaped": escaped.replace("%2F", "%2f")})
+
+        worker = client.app.state.worker
+        monkeypatch.setattr(client.app.state.http_client, "_transport", httpx.MockTransport(transport))
+        client.portal.call(worker._process_task, task_id)
+        assert seen == [f"Bearer {secret}"]
+        for value in (secret, encoded, escaped, escaped.replace("%2F", "%2f")):
+            assert value not in json.dumps(store.get_task(task_id), default=str)
+        for path in (f"/v1/video/tasks/{task_id}", "/v1/video/tasks?view=summary", f"/v1/video/tasks/{task_id}/result"):
+            body = client.get(path).text
+            assert all(value not in body for value in (secret, encoded, escaped))
+        retry = client.post(f"/v1/video/tasks/{task_id}/retry", json={"routing_mode": "exact"})
+        assert retry.status_code == 200, retry.text
+        retry_id = retry.json()["task_id"]
+        assert store.get_task(retry_id)["request"]["credential_ref"] == snapshot["credential_ref"]
+        client.portal.call(worker._process_task, retry_id)
+        assert seen == [f"Bearer {secret}"] * 2
+        assert secret not in json.dumps(store.get_task(retry_id), default=str)
+
+        state["fail"] = True
+        failure = client.post(f"/v1/video/tasks/{task_id}/retry", json={"routing_mode": "exact"})
+        failure_id = failure.json()["task_id"]
+        client.portal.call(worker._process_task, failure_id)
+        assert store.get_task(failure_id)["status"] == "failed"
+        for value in (secret, encoded, escaped):
+            assert value not in json.dumps(store.get_task(failure_id), default=str)
+            assert value not in client.get(f"/v1/video/tasks/{failure_id}").text
+        assert secret not in client.get(f"/v1/video/tasks/{failure_id}/result").text
+
+        monkeypatch.delenv("DEMO_API_KEY")
+        missing = client.post(f"/v1/video/tasks/{task_id}/retry", json={"routing_mode": "exact"})
+        assert missing.status_code == 200
+        missing_id = missing.json()["task_id"]
+        client.portal.call(worker._process_task, missing_id)
+        failed = store.get_task(missing_id)
+        assert failed["status"] == "failed"
+        assert failed["error"]["code"] == "credential_unavailable"
+        assert seen == [f"Bearer {secret}"] * 3
+
+        config = client.app.state.provider_configs["demo_provider"]
+        config.auth_env = "DIFFERENT_PROVIDER_KEY"
+        denied = client.post(f"/v1/video/tasks/{task_id}/retry", json={"routing_mode": "exact"})
+        assert denied.status_code == 400
+
+
+def test_vertex_project_and_location_preserve_path_without_endpoint_override(client_factory, monkeypatch):
+    from app.providers.vertex_veo import VertexVeoProvider
+
+    monkeypatch.setenv("DEMO_API_KEY", "synthetic-vertex-credential")
+    with client_factory() as client:
+        async def no_submit(task_id):
+            pass
+
+        worker = client.app.state.worker
+        worker.submit = no_submit
+        config = client.app.state.provider_configs["demo_provider"]
+        config.provider_type = "vertex_veo"
+        config.api_path = "/v1/projects/{project}/locations/{location}/models/{model}:predict"
+        worker.providers[config.provider_id] = VertexVeoProvider(app_config=client.app.state.config, http_client=client.app.state.http_client)
+        seen = []
+        def transport(request):
+            seen.append((request.url.host, request.url.path))
+            return httpx.Response(200, json={"id": "vertex-job"})
+        monkeypatch.setattr(client.app.state.http_client, "_transport", httpx.MockTransport(transport))
+        payload = {"provider": "demo_provider", "model": "demo-model", "prompt": "test",
+                   "provider_options": {"project": "my-project_1", "location": "europe-west4"}}
+        response = client.post("/v1/video/generations", json=payload)
+        assert response.status_code == 200, response.text
+        task_id = response.json()["task_id"]
+        client.portal.call(worker._process_task, task_id)
+        assert client.app.state.store.get_task(task_id)["status"] == "succeeded"
+        assert seen == [("example.com", "/v1/projects/my-project_1/locations/europe-west4/models/demo-model:predict")]
+        for invalid in ("../other", "https://attacker.invalid", "bad?query=1"):
+            response = client.post("/v1/video/generations", json={**payload, "provider_options": {"project": invalid}})
+            assert response.status_code == 400
+        assert len(seen) == 1
+
+
+def test_legacy_result_redacts_known_credentials_but_preserves_signed_media(client_factory, monkeypatch):
+    secret = "synthetic/legacy+credential"
+    monkeypatch.setenv("DEMO_API_KEY", secret)
+    encoded = base64.b64encode(secret.encode()).decode()
+    signed_url = "https://media.invalid/image.png?signature=synthetic-signed-media"
+    with client_factory() as client:
+        store = client.app.state.store
+        store.create_task(task_id="legacy-result", provider="demo_provider", model="demo-model",
+                          operation="generate", prompt="ordinary", request_payload={"provider": "demo_provider",
+                          "model": "demo-model", "prompt": "ordinary", "provider_options": {}})
+        store.set_result("legacy-result", {"video_url": signed_url, "raw_response": {"value": encoded}})
+        for path in ("/v1/video/tasks/legacy-result", "/v1/video/tasks?view=summary",
+                     "/v1/video/tasks/legacy-result/result"):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert secret not in response.text and encoded not in response.text
+            assert signed_url in response.text
+
+
+def test_gateway_credential_is_not_persisted_from_upstream_echo(client_factory, monkeypatch):
+    gateway_secret = "synthetic-gateway-credential-91642"
+    monkeypatch.setenv("VIDEO_GATEWAY_BEARER_TOKEN", gateway_secret)
+    monkeypatch.setenv("DEMO_API_KEY", "synthetic-upstream-credential-32716")
+    with client_factory() as client:
+        client.headers["Authorization"] = f"Bearer {gateway_secret}"
+
+        async def no_submit(task_id):
+            pass
+
+        worker = client.app.state.worker
+        worker.submit = no_submit
+        rejected = client.post("/v1/video/generations", json={"provider": "demo_provider", "model": "demo-model",
+                                                            "prompt": gateway_secret})
+        assert rejected.status_code == 400 and gateway_secret not in rejected.text
+        response = client.post("/v1/video/generations", json={"provider": "demo_provider", "model": "demo-model",
+                                                            "prompt": "ordinary"})
+        assert response.status_code == 200
+        task_id = response.json()["task_id"]
+        monkeypatch.setattr(client.app.state.http_client, "_transport", httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"id": "job", "echo": gateway_secret})))
+        client.portal.call(worker._process_task, task_id)
+        assert gateway_secret not in json.dumps(client.app.state.store.get_task(task_id), default=str)
+        assert gateway_secret not in client.get(f"/v1/video/tasks/{task_id}").text

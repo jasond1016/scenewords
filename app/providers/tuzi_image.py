@@ -890,6 +890,8 @@ def _build_headers(provider_config: ProviderConfig, provider_options: dict[str, 
 
 
 def _resolve_api_key(provider_config: ProviderConfig, provider_options: dict[str, Any]) -> str | None:
+    if "__credential" in provider_options:
+        return provider_options["__credential"]
     explicit = provider_options.get("api_key")
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
