@@ -121,7 +121,7 @@ export default function App() {
               path="/settings"
               element={
                 <SettingsPage
-                  providers={catalogQuery.data?.providers ?? []}
+                  providers={catalogQuery.data?.providers}
                 />
               }
             />

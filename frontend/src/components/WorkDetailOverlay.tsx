@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { fetchCatalog, fetchTaskDetail } from "../api";
@@ -10,6 +10,7 @@ import { useI18n } from "../i18n";
 import {
   buildLightboxItems,
   resolveInitialLightboxState,
+  type LightboxMediaItem,
 } from "../lightbox";
 import {
   buildReuseDraft,
@@ -52,6 +53,10 @@ interface Props {
   onClose: () => void;
 }
 
+function lightboxIdentity(kind: "image" | "video", item: LightboxMediaItem) {
+  return { kind, taskId: item.taskId, imageIndex: item.imageIndex };
+}
+
 export function WorkDetailOverlay(props: Props) {
   const { tasks, initialTaskId, initialItemKey, initialAction, onClose } = props;
   const { locale, t } = useI18n();
@@ -60,50 +65,32 @@ export function WorkDetailOverlay(props: Props) {
   const navigate = useNavigate();
   const imageLightboxItems = useMemo(() => buildLightboxItems(tasks, "image"), [tasks]);
   const videoLightboxItems = useMemo(() => buildLightboxItems(tasks, "video"), [tasks]);
-  const resolveInitialState = useCallback(() => {
+  const [lightboxState, setLightboxState] = useState(() => {
     const initialState = resolveInitialLightboxState(
       initialTaskId,
       tasks,
       imageLightboxItems,
       videoLightboxItems,
     );
-    if (!initialState || initialState.kind !== "image" || !initialItemKey) {
-      return initialState;
-    }
-    const itemIndex = imageLightboxItems.findIndex((item) => item.key === initialItemKey);
-    return itemIndex >= 0 ? { ...initialState, index: itemIndex } : initialState;
-  }, [imageLightboxItems, initialItemKey, initialTaskId, tasks, videoLightboxItems]);
-  const [lightboxState, setLightboxState] = useState<{ kind: "image" | "video"; index: number } | null>(
-    resolveInitialState,
-  );
+    if (!initialState) return null;
+    const items = initialState.kind === "image" ? imageLightboxItems : videoLightboxItems;
+    const item = (initialItemKey && items.find((candidate) => candidate.taskId === initialTaskId && candidate.key === initialItemKey)) || items[initialState.index];
+    return item ? lightboxIdentity(initialState.kind, item) : null;
+  });
+  const initialIdentity = useRef(lightboxState);
+  const initialActionMatches = useRef(imageLightboxItems.some((item) => item.taskId === initialTaskId && item.key === initialItemKey));
   const isLightboxOpen = lightboxState !== null;
   const taskById = useMemo(
     () => new Map(tasks.map((task) => [task.task_id, task])),
     [tasks],
   );
 
-  useEffect(() => {
-    const nextState = resolveInitialState();
-    if (!nextState) {
-      onClose();
-      return;
-    }
-    setLightboxState((current) => {
-      if (current && current.kind === nextState.kind && current.index === nextState.index) {
-        return current;
-      }
-      return nextState;
-    });
-  }, [onClose, resolveInitialState]);
-
   const lightboxItems = lightboxState?.kind === "video" ? videoLightboxItems : imageLightboxItems;
-  const lightboxIndex = lightboxState?.index ?? null;
-  const lightboxItem = useMemo(() => {
-    if (lightboxIndex == null || lightboxIndex < 0 || lightboxIndex >= lightboxItems.length) {
-      return null;
-    }
-    return lightboxItems[lightboxIndex];
-  }, [lightboxIndex, lightboxItems]);
+  const lightboxIndex = lightboxState ? lightboxItems.findIndex((item) =>
+    item.taskId === lightboxState.taskId && item.imageIndex === lightboxState.imageIndex,
+  ) : -1;
+  const lightboxItem = lightboxItems[lightboxIndex] ?? null;
+  const lightboxKey = lightboxState ? JSON.stringify(lightboxState) : undefined;
   const currentLightboxTask = lightboxItem
     ? taskById.get(lightboxItem.taskId) ?? null
     : null;
@@ -116,12 +103,12 @@ export function WorkDetailOverlay(props: Props) {
         : [],
     [currentLightboxTask?.generation_id, tasks],
   );
-  const currentItemScope = useRef({ key: lightboxItem?.key });
-  if (currentItemScope.current.key !== lightboxItem?.key) currentItemScope.current = { key: lightboxItem?.key };
+  const currentItemScope = useRef({ key: lightboxKey });
+  if (currentItemScope.current.key !== lightboxKey) currentItemScope.current = { key: lightboxKey };
   useEffect(() => {
-    currentItemScope.current = { key: lightboxItem?.key };
+    currentItemScope.current = { key: lightboxKey };
     return () => { currentItemScope.current = { key: undefined }; };
-  }, [lightboxItem?.key]);
+  }, [lightboxKey]);
   const [isEditPromptOpen, setIsEditPromptOpen] = useState(false);
   const [editInstruction, setEditInstruction] = useState("");
   const [isResizeOptionsOpen, setIsResizeOptionsOpen] = useState(false);
@@ -156,28 +143,22 @@ export function WorkDetailOverlay(props: Props) {
   const errorTask = taskDetailQuery.data ?? currentLightboxTask;
 
   useEffect(() => {
-    const isInitialImage = currentLightboxTask?.task_id === initialTaskId && lightboxItem?.key === initialItemKey;
+    const isInitialImage = lightboxState?.kind === "image" && lightboxKey === JSON.stringify(initialIdentity.current) && initialActionMatches.current;
     setIsEditPromptOpen(isInitialImage && initialAction === "edit");
     setEditInstruction("");
     setIsResizeOptionsOpen(isInitialImage && initialAction === "resize");
     setValidationError(null);
-  }, [currentLightboxTask?.task_id, lightboxItem?.key, initialAction, initialItemKey, initialTaskId]);
+  }, [lightboxKey, initialAction, initialItemKey]);
 
   useOverlayScrollLock(isLightboxOpen);
 
   useEffect(() => {
-    if (!lightboxItems.length) {
+    if (lightboxIndex < 0) {
       onClose();
-      return;
     }
-    if (lightboxIndex != null && lightboxIndex >= lightboxItems.length) {
-      setLightboxState((current) =>
-        current ? { ...current, index: lightboxItems.length - 1 } : null,
-      );
-    }
-  }, [lightboxIndex, lightboxItems, onClose]);
+  }, [lightboxIndex, onClose]);
 
-  useEscapeToClose(lightboxIndex != null, onClose);
+  useEscapeToClose(isLightboxOpen, onClose);
 
   const deleteMutation = useMutation<unknown, Error, TaskActionPayload, { key: string | undefined }>({
     mutationFn: (payload) => runTaskAction(payload, settings.gatewayToken),
@@ -263,11 +244,11 @@ export function WorkDetailOverlay(props: Props) {
       ]);
     },
   });
-  useMutationFeedback(deleteMutation, lightboxItem?.key);
-  useMutationFeedback(retryMutation, lightboxItem?.key);
-  useMutationFeedback(highResolutionCandidateMutation, lightboxItem?.key);
-  useMutationFeedback(editMutation, lightboxItem?.key);
-  useEffect(() => resizeMutation.reset(), [lightboxItem?.key, resizeMutation.reset]);
+  useMutationFeedback(deleteMutation, lightboxKey);
+  useMutationFeedback(retryMutation, lightboxKey);
+  useMutationFeedback(highResolutionCandidateMutation, lightboxKey);
+  useMutationFeedback(editMutation, lightboxKey);
+  useEffect(() => resizeMutation.reset(), [lightboxKey, resizeMutation.reset]);
 
   if (!lightboxItem || !currentLightboxTask) {
     return null;
@@ -354,13 +335,13 @@ export function WorkDetailOverlay(props: Props) {
           ) : null}
         </>}
         topActions={
-          <MediaOverlayExportActions key={lightboxItem.key} task={currentLightboxTask} downloadUrl={lightboxItem.url} />
+          <MediaOverlayExportActions key={`${lightboxKey}:${lightboxItem.url}`} task={currentLightboxTask} downloadUrl={lightboxItem.url} />
         }
         bottomActions={
           lightboxItem.kind === "image" && currentLightboxTask.status === "succeeded" ? (
             <div className="media-overlay-action-stack" data-overlay-scroll="allow">
               <MediaOverlayImageActions
-                key={lightboxItem.key}
+                key={lightboxKey}
                 disabled={retryMutation.isPending || reuseMutation.isPending || highResolutionCandidateMutation.isPending || editMutation.isPending || resizeMutation.isPending}
                 isEditPromptOpen={isEditPromptOpen}
                 isResizeOptionsOpen={isResizeOptionsOpen}
@@ -449,26 +430,25 @@ export function WorkDetailOverlay(props: Props) {
         media={
           <AppLightboxStage
             items={lightboxItems}
-            index={lightboxIndex ?? 0}
+            index={lightboxIndex}
             taskById={taskById}
-            onIndexChange={(nextIndex) =>
-              setLightboxState((current) =>
-                current ? { ...current, index: nextIndex } : null,
-              )
-            }
+            onIndexChange={(nextIndex) => {
+              const item = lightboxItems[nextIndex];
+              if (item && lightboxState) setLightboxState(lightboxIdentity(lightboxState.kind, item));
+            }}
             onClose={onClose}
           />
         }
         sidebar={
           <MediaDetailSidebar
-            key={lightboxItem.key}
+            key={lightboxKey}
             task={currentLightboxTask}
             catalog={catalogQuery.data}
             versionTasks={versionTasks.filter((version) => lightboxItems.some((item) => item.taskId === version.task_id))}
             onVersionSelect={(taskId) => {
-              const nextIndex = lightboxItems.findIndex((item) => item.taskId === taskId);
-              if (nextIndex >= 0) {
-                setLightboxState((current) => current ? { ...current, index: nextIndex } : current);
+              const item = lightboxItems.find((item) => item.taskId === taskId);
+              if (item && lightboxState) {
+                setLightboxState(lightboxIdentity(lightboxState.kind, item));
               }
             }}
             statusLabel={formatOverlayTaskStatus(currentLightboxTask, t)}

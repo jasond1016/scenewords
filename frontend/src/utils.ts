@@ -227,9 +227,23 @@ export function extractVideoUrl(task: VideoTaskDetail): string | null {
 }
 
 export function extractImageUrls(task: VideoTaskDetail): string[] {
+  return extractImageOutputs(task).map((output) => output.url);
+}
+
+export function extractImageOutputs(task: VideoTaskDetail): Array<{ index: number; url: string }> {
   const result = task.result;
   if (!result || typeof result !== "object") {
     return [];
+  }
+  const outputs = (result as Record<string, unknown>).image_outputs;
+  if (Array.isArray(outputs)) {
+    return outputs.flatMap((item) => {
+      if (!item || typeof item !== "object") return [];
+      const entry = item as Record<string, unknown>;
+      const url = [entry.local_url, entry.url].find((value) => typeof value === "string" && value.trim());
+      return Number.isInteger(entry.index) && typeof entry.index === "number" && entry.index >= 0 && typeof url === "string"
+        ? [{ index: entry.index, url: url.trim() }] : [];
+    });
   }
   const localUrls: string[] = [];
   const pushLocalUrl = (value: unknown) => {
@@ -244,9 +258,9 @@ export function extractImageUrls(task: VideoTaskDetail): string[] {
     }
   }
   if (localUrls.length) {
-    return Array.from(new Set(localUrls));
+    return Array.from(new Set(localUrls)).map((url, index) => ({ index, url }));
   }
-  return extractOriginalImageUrls(task);
+  return extractOriginalImageUrls(task).map((url, index) => ({ index, url }));
 }
 
 export function extractOriginalImageUrls(task: VideoTaskDetail): string[] {

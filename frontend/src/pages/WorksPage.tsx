@@ -21,7 +21,7 @@ import {
   buildLightboxItems,
   extractVideoPoster,
   inferTaskAspectRatio,
-  type LightboxKind,
+  type LightboxMediaItem,
 } from "../lightbox";
 import {
   buildReuseDraft,
@@ -69,6 +69,10 @@ const ALL_PROJECTS = "__all__";
 const STANDALONE_PROJECT = "__standalone__";
 const GRID_GAP = 8;
 
+function lightboxIdentity(kind: "image" | "video", item: LightboxMediaItem) {
+  return { kind, taskId: item.taskId, imageIndex: item.imageIndex };
+}
+
 export function WorksPage(props: Props) {
   const { tasks, loading } = props;
   const { locale, t } = useI18n();
@@ -78,6 +82,15 @@ export function WorksPage(props: Props) {
   const navigate = useNavigate();
   const handledTaskDeepLinkRef = useRef<string>("");
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+  const gatewayRef = useRef({ token: settings.gatewayToken, revision: 0 });
+  if (gatewayRef.current.token !== settings.gatewayToken) {
+    gatewayRef.current = { token: settings.gatewayToken, revision: gatewayRef.current.revision + 1 };
+  }
+  const [gatewayRevision, setGatewayRevision] = useState(0);
+  const deletedRef = useRef({ gateway: gatewayRef.current, ids: new Set<string>() });
+  if (deletedRef.current.gateway !== gatewayRef.current) {
+    deletedRef.current = { gateway: gatewayRef.current, ids: new Set() };
+  }
 
   const [browseFilter, setBrowseFilter] = useState<BrowseFilter>("all");
   const [sortOrder, setSortOrder] = useState<SortOrder>("recent");
@@ -93,12 +106,14 @@ export function WorksPage(props: Props) {
   const setHint = useCallback((message: string, error = false) => setHintFeedback({ message, error }), []);
   const clearHint = useCallback(() => setHintFeedback(null), []);
   useFeedbackTimeout(clearHint, hintFeedback, !!hintFeedback && !hintFeedback.error);
-  const [lightboxState, setLightboxState] = useState<{ kind: LightboxKind; index: number } | null>(null);
+  const [lightboxState, setLightboxState] = useState<{ kind: "image" | "video"; taskId: string; imageIndex: number | undefined } | null>(null);
   const [extraTasks, setExtraTasks] = useState<VideoTaskDetail[]>([]);
+  const [extraScope, setExtraScope] = useState(gatewayRef.current);
   const [nextOffset, setNextOffset] = useState(TASK_PAGE_SIZE);
   const [hasMorePages, setHasMorePages] = useState(() => inferHasMorePages(tasks));
   const isLightboxOpen = lightboxState !== null;
-  const allTasks = useMemo(() => mergeTaskLists(tasks, extraTasks), [extraTasks, tasks]);
+  const allTasks = useMemo(() => mergeTaskLists(extraScope === gatewayRef.current ? extraTasks : [], tasks)
+    .filter((task) => !deletedRef.current.ids.has(task.task_id)), [extraScope, extraTasks, tasks, settings.gatewayToken, gatewayRevision]);
   const taskById = useMemo(
     () => new Map(allTasks.map((task) => [task.task_id, task])),
     [allTasks],
@@ -106,9 +121,15 @@ export function WorksPage(props: Props) {
 
   useEffect(() => {
     setExtraTasks([]);
+    setExtraScope(gatewayRef.current);
     setNextOffset(TASK_PAGE_SIZE);
     setHasMorePages(inferHasMorePages(tasks));
-  }, [settings.gatewayToken]);
+    setLightboxState(null);
+    setCheckedIds(new Set());
+    setSelectMode(false);
+    clearHint();
+    handledTaskDeepLinkRef.current = "";
+  }, [settings.gatewayToken, gatewayRevision]);
 
   useEffect(() => {
     if (nextOffset === TASK_PAGE_SIZE) {
@@ -238,13 +259,11 @@ export function WorksPage(props: Props) {
     [completedTasks],
   );
   const lightboxItems = lightboxState?.kind === "video" ? videoLightboxItems : imageLightboxItems;
-  const lightboxIndex = lightboxState?.index ?? null;
-  const lightboxItem = useMemo(() => {
-    if (lightboxIndex == null || lightboxIndex < 0 || lightboxIndex >= lightboxItems.length) {
-      return null;
-    }
-    return lightboxItems[lightboxIndex];
-  }, [lightboxIndex, lightboxItems]);
+  const lightboxIndex = lightboxState ? lightboxItems.findIndex((item) =>
+    item.taskId === lightboxState.taskId && item.imageIndex === lightboxState.imageIndex,
+  ) : -1;
+  const lightboxItem = lightboxItems[lightboxIndex] ?? null;
+  const lightboxKey = lightboxState ? JSON.stringify(lightboxState) : undefined;
   const currentLightboxTask = lightboxItem
     ? taskById.get(lightboxItem.taskId) ?? null
     : null;
@@ -256,12 +275,12 @@ export function WorksPage(props: Props) {
       : [],
     [allTasks, currentLightboxTask?.generation_id],
   );
-  const currentItemScope = useRef({ key: lightboxItem?.key });
-  if (currentItemScope.current.key !== lightboxItem?.key) currentItemScope.current = { key: lightboxItem?.key };
+  const currentItemScope = useRef({ key: lightboxKey });
+  if (currentItemScope.current.key !== lightboxKey) currentItemScope.current = { key: lightboxKey };
   useEffect(() => {
-    currentItemScope.current = { key: lightboxItem?.key };
+    currentItemScope.current = { key: lightboxKey };
     return () => { currentItemScope.current = { key: undefined }; };
-  }, [lightboxItem?.key]);
+  }, [lightboxKey]);
   const [isEditPromptOpen, setIsEditPromptOpen] = useState(false);
   const [editInstruction, setEditInstruction] = useState("");
   const [isResizeOptionsOpen, setIsResizeOptionsOpen] = useState(false);
@@ -301,40 +320,34 @@ export function WorksPage(props: Props) {
     setIsResizeOptionsOpen(false);
     setValidationError(null);
     clearHint();
-  }, [lightboxItem?.key, clearHint]);
+  }, [lightboxKey, clearHint]);
 
   useOverlayScrollLock(isLightboxOpen);
 
   useEffect(() => {
-    if (!lightboxItems.length) {
+    if (lightboxState && lightboxIndex < 0) {
       setLightboxState(null);
-      return;
     }
-    if (lightboxIndex != null && lightboxIndex >= lightboxItems.length) {
-      setLightboxState((current) =>
-        current ? { ...current, index: lightboxItems.length - 1 } : null,
-      );
-    }
-  }, [lightboxIndex, lightboxItems]);
+  }, [lightboxIndex, lightboxState]);
 
-  useEscapeToClose(lightboxIndex != null, () => setLightboxState(null));
+  useEscapeToClose(isLightboxOpen, () => setLightboxState(null));
   useEscapeToClose(selectMode && !isLightboxOpen, () => exitSelectMode());
 
   const openImageLightbox = (taskId: string, imageUrl?: string) => {
-    const index = imageLightboxItems.findIndex(
+    const item = imageLightboxItems.find(
       (item) => item.taskId === taskId && (!imageUrl || item.url === imageUrl),
     );
-    if (index >= 0) {
-      setLightboxState({ kind: "image", index });
+    if (item) {
+      setLightboxState(lightboxIdentity("image", item));
     }
   };
 
   const openVideoLightbox = (taskId: string, videoUrl?: string) => {
-    const index = videoLightboxItems.findIndex(
+    const item = videoLightboxItems.find(
       (item) => item.taskId === taskId && (!videoUrl || item.url === videoUrl),
     );
-    if (index >= 0) {
-      setLightboxState({ kind: "video", index });
+    if (item) {
+      setLightboxState(lightboxIdentity("video", item));
     }
   };
 
@@ -360,17 +373,17 @@ export function WorksPage(props: Props) {
     setSelectedTaskId(taskId);
 
     if (targetTask.asset_type === "video") {
-      const nextIndex = allVideoLightboxItems.findIndex((item) => item.taskId === taskId);
-      if (nextIndex >= 0) {
-        setLightboxState({ kind: "video", index: nextIndex });
+      const item = allVideoLightboxItems.find((item) => item.taskId === taskId);
+      if (item) {
+        setLightboxState(lightboxIdentity("video", item));
       }
       return;
     }
-    const nextIndex = allImageLightboxItems.findIndex((item) => item.taskId === taskId);
-    if (nextIndex >= 0) {
-      setLightboxState({ kind: "image", index: nextIndex });
+    const item = allImageLightboxItems.find((item) => item.taskId === taskId);
+    if (item) {
+      setLightboxState(lightboxIdentity("image", item));
     }
-  }, [allImageLightboxItems, allVideoLightboxItems, completedTasks, location.search]);
+  }, [allImageLightboxItems, allVideoLightboxItems, completedTasks, location.search, settings.gatewayToken, gatewayRevision]);
 
   const deleteMutation = useMutation<unknown, Error, TaskActionPayload, { key: string | undefined }>({
     mutationFn: (payload) => runTaskAction(payload, settings.gatewayToken),
@@ -385,29 +398,42 @@ export function WorksPage(props: Props) {
   });
 
   const bulkDeleteMutation = useMutation({
-    mutationFn: async (targets: VideoTaskDetail[]) => {
-      let deleted = 0;
+    mutationFn: async ({ targets, gateway }: { targets: VideoTaskDetail[]; gateway: typeof gatewayRef.current }) => {
+      const deleted: string[] = [];
       for (const task of targets) {
-        await runTaskAction(
-          { taskId: task.task_id, assetType: task.asset_type, action: "delete" },
-          settings.gatewayToken,
-        );
-        deleted += 1;
+        try {
+          await runTaskAction(
+            { taskId: task.task_id, assetType: task.asset_type, action: "delete" },
+            gateway.token,
+          );
+          deleted.push(task.task_id);
+        } catch (error) {
+          return { deleted, error: error instanceof Error ? error.message : String(error) };
+        }
       }
-      return deleted;
+      return { deleted, error: null };
     },
-    onSuccess: async (deleted, targets) => {
-      const removed = new Set(targets.map((task) => task.task_id));
-      setExtraTasks((current) => current.filter((task) => !removed.has(task.task_id)));
-      setHint(t("works.deletedCount", { count: deleted }));
-      exitSelectMode();
+    onSuccess: async ({ deleted, error }, { gateway }) => {
+      const removed = new Set(deleted);
+      if (gateway.token === gatewayRef.current.token && removed.size) {
+        if (deletedRef.current.gateway !== gatewayRef.current) {
+          deletedRef.current = { gateway: gatewayRef.current, ids: new Set() };
+        }
+        for (const id of removed) deletedRef.current.ids.add(id);
+        setExtraTasks((current) => current.filter((task) => !removed.has(task.task_id)));
+      }
+      if (gateway !== gatewayRef.current) return;
+      setCheckedIds((current) => new Set([...current].filter((id) => !removed.has(id))));
+      if (error) {
+        setHint(`${t("works.deletedCount", { count: deleted.length })} ${t("works.deleteFailed", { message: error })}`, true);
+      } else {
+        setHint(t("works.deletedCount", { count: deleted.length }));
+        exitSelectMode();
+      }
     },
-    onError: (error: Error) => {
-      setHint(t("works.deleteFailed", { message: error.message }), true);
-    },
-    onSettled: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["tasks", settings.gatewayToken] });
-      await queryClient.invalidateQueries({ queryKey: ["task-cost-summary", settings.gatewayToken] });
+    onSettled: async (_data, _error, { gateway }) => {
+      await queryClient.invalidateQueries({ queryKey: ["tasks", gateway.token] });
+      await queryClient.invalidateQueries({ queryKey: ["task-cost-summary", gateway.token] });
     },
   });
 
@@ -484,22 +510,42 @@ export function WorksPage(props: Props) {
       ]);
     },
   });
-  useMutationFeedback(deleteMutation, lightboxItem?.key);
-  useMutationFeedback(retryMutation, lightboxItem?.key);
-  useMutationFeedback(highResolutionCandidateMutation, lightboxItem?.key);
-  useMutationFeedback(editMutation, lightboxItem?.key);
-  useEffect(() => resizeMutation.reset(), [lightboxItem?.key, resizeMutation.reset]);
+  useMutationFeedback(deleteMutation, lightboxKey);
+  useMutationFeedback(retryMutation, lightboxKey);
+  useMutationFeedback(highResolutionCandidateMutation, lightboxKey);
+  useMutationFeedback(editMutation, lightboxKey);
+  useEffect(() => resizeMutation.reset(), [lightboxKey, resizeMutation.reset]);
   const loadMoreMutation = useMutation({
-    mutationFn: () => fetchTaskPage(TASK_PAGE_SIZE, settings.gatewayToken, "summary", nextOffset),
-    onSuccess: (page) => {
+    mutationFn: ({ gateway, offset }: { gateway: typeof gatewayRef.current; offset: number }) =>
+      fetchTaskPage(TASK_PAGE_SIZE, gateway.token, "summary", offset),
+    onSuccess: (page, { gateway }) => {
+      if (gateway !== gatewayRef.current) return;
       setExtraTasks((current) => mergeTaskLists(current, page.tasks));
       setNextOffset((current) => current + TASK_PAGE_SIZE);
       setHasMorePages(page.has_more);
     },
-    onError: (error: Error) => {
+    onError: (error: Error, { gateway }) => {
+      if (gateway !== gatewayRef.current) return;
       setHint(t("works.loadMoreFailed", { message: error.message }), true);
     },
   });
+
+  useEffect(() => {
+    loadMoreMutation.reset();
+    bulkDeleteMutation.reset();
+  }, [settings.gatewayToken, gatewayRevision, loadMoreMutation.reset, bulkDeleteMutation.reset]);
+
+  useEffect(() => {
+    const unsubscribe = useAppSettingsStore.subscribe((state, previous) => {
+      if (state.gatewayToken === previous.gatewayToken) return;
+      gatewayRef.current = { token: state.gatewayToken, revision: gatewayRef.current.revision + 1 };
+      setGatewayRevision(gatewayRef.current.revision);
+    });
+    return () => {
+      unsubscribe();
+      gatewayRef.current = { ...gatewayRef.current };
+    };
+  }, []);
 
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;
@@ -507,10 +553,11 @@ export function WorksPage(props: Props) {
       return;
     }
 
+    const gateway = gatewayRef.current;
     const observer = new IntersectionObserver(
       ([entry]) => {
-        if (entry?.isIntersecting && !loadMoreMutation.isPending) {
-          loadMoreMutation.mutate();
+        if (entry?.isIntersecting && !loadMoreMutation.isPending && gateway === gatewayRef.current) {
+          loadMoreMutation.mutate({ gateway, offset: nextOffset });
         }
       },
       {
@@ -834,7 +881,7 @@ export function WorksPage(props: Props) {
           <button
             type="button"
             className="btn-outline"
-            onClick={() => loadMoreMutation.mutate()}
+            onClick={() => loadMoreMutation.mutate({ gateway: gatewayRef.current, offset: nextOffset })}
             disabled={loadMoreMutation.isPending}
           >
             {loadMoreMutation.isPending ? t("works.loadingMore") : t("works.loadMore")}
@@ -844,6 +891,7 @@ export function WorksPage(props: Props) {
 
       {selectMode ? (
         <div className="select-bar" role="group" aria-label={t("works.select")}>
+          {hintFeedback?.error ? <span role="alert">{hint}</span> : null}
           <span className="tabular-nums text-[var(--c-text-secondary)]">
             {t("works.selectedCount", { count: checkedTasks.length })}
           </span>
@@ -866,7 +914,7 @@ export function WorksPage(props: Props) {
             disabled={!checkedTasks.length || bulkDeleteMutation.isPending}
             onClick={() => {
               if (window.confirm(t("works.deleteSelectedConfirm", { count: checkedTasks.length }))) {
-                bulkDeleteMutation.mutate(checkedTasks);
+                bulkDeleteMutation.mutate({ targets: checkedTasks, gateway: gatewayRef.current });
               }
             }}
           >
@@ -902,13 +950,13 @@ export function WorksPage(props: Props) {
               ) : null}
             </>}
             topActions={
-              <MediaOverlayExportActions key={lightboxItem.key} task={currentLightboxTask} downloadUrl={lightboxItem.url} />
+              <MediaOverlayExportActions key={`${lightboxKey}:${lightboxItem.url}`} task={currentLightboxTask} downloadUrl={lightboxItem.url} />
             }
             bottomActions={
               lightboxItem.kind === "image" && currentLightboxTask.status === "succeeded" ? (
                 <div className="media-overlay-action-stack" data-overlay-scroll="allow">
                   <MediaOverlayImageActions
-                    key={lightboxItem.key}
+                    key={lightboxKey}
                     disabled={retryMutation.isPending || reuseMutation.isPending || highResolutionCandidateMutation.isPending || editMutation.isPending || resizeMutation.isPending}
                     isEditPromptOpen={isEditPromptOpen}
                     isResizeOptionsOpen={isResizeOptionsOpen}
@@ -997,26 +1045,25 @@ export function WorksPage(props: Props) {
             media={
               <AppLightboxStage
                 items={lightboxItems}
-                index={lightboxIndex ?? 0}
+                index={lightboxIndex}
                 taskById={taskById}
-                onIndexChange={(nextIndex) =>
-                  setLightboxState((current) =>
-                    current ? { ...current, index: nextIndex } : null,
-                  )
-                }
+                onIndexChange={(nextIndex) => {
+                  const item = lightboxItems[nextIndex];
+                  if (item && lightboxState) setLightboxState(lightboxIdentity(lightboxState.kind, item));
+                }}
                 onClose={() => setLightboxState(null)}
               />
             }
             sidebar={
               <MediaDetailSidebar
-                key={lightboxItem.key}
+                key={lightboxKey}
                 task={currentLightboxTask}
                 catalog={catalogQuery.data}
                 versionTasks={versionTasks.filter((version) => lightboxItems.some((item) => item.taskId === version.task_id))}
                 onVersionSelect={(taskId) => {
-                  const nextIndex = lightboxItems.findIndex((item) => item.taskId === taskId);
-                  if (nextIndex >= 0) {
-                    setLightboxState((current) => current ? { ...current, index: nextIndex } : current);
+                  const item = lightboxItems.find((item) => item.taskId === taskId);
+                  if (item && lightboxState) {
+                    setLightboxState(lightboxIdentity(lightboxState.kind, item));
                   }
                 }}
                 statusLabel={formatOverlayTaskStatus(currentLightboxTask, t)}

@@ -1,6 +1,7 @@
 import { CaretDown, DotsThree, WarningCircle, X } from "@phosphor-icons/react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { fetchResultImage } from "../api";
 import { useI18n, type TranslateFn } from "../i18n";
 import { describeTaskPrompt, deriveTaskFormatMeta } from "../overlayTaskPresentation";
 import { copyText } from "../overlayTaskUtils";
@@ -316,9 +317,7 @@ function VersionComparisonCard(props: { task: VideoTaskDetail; imageUrl?: string
     if (!imageUrl) { setState("error"); return; }
     const controller = new AbortController();
     let objectUrl = "";
-    const headers = new Headers();
-    if (token.trim()) headers.set("Authorization", `Bearer ${token.trim()}`);
-    void fetch(imageUrl, { headers, signal: controller.signal })
+    void fetchResultImage(imageUrl, token, controller.signal)
       .then((response) => { if (!response.ok) throw new Error(`HTTP ${response.status}`); return response.blob(); })
       .then((blob) => {
         if (controller.signal.aborted) return;

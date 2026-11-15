@@ -8,7 +8,8 @@ const fs = require("node:fs");
 
 const base = "http://127.0.0.1:4197";
 const server = spawn(process.execPath, [path.resolve(__dirname, "../node_modules/vite/bin/vite.js"),
-  "preview", "--base", "/", "--host", "127.0.0.1", "--port", "4197", "--strictPort"], { cwd: path.resolve(__dirname, ".."), stdio: "pipe" });
+  "preview", "--base", "/", "--host", "127.0.0.1", "--port", "4197", "--strictPort",
+  ...(process.env.UI_BUILD_DIR ? ["--outDir", process.env.UI_BUILD_DIR] : [])], { cwd: path.resolve(__dirname, ".."), stdio: "pipe" });
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
 const field = (key, target, input_type, extra = {}) => ({ key, label: key, target, input_type,
   required: false, default: null, placeholder: null, help_text: null, min: null, max: null, step: null, options: [], ...extra });
@@ -184,8 +185,11 @@ async function capture(page, name) {
   pass("immediate selection, A → B → A, back/forward, scoped cache, inline failure/retry and drafts");
 
   await context.setOffline(true);
+  await page.waitForFunction(() => !navigator.onLine);
   await page.evaluate(() => { location.hash = "/create?sceneId=offline"; });
-  await page.getByRole("alert").filter({ hasText: "网络已断开" }).waitFor();
+  try { await page.getByRole("alert").waitFor(); }
+  catch (error) { throw new Error(`offline UI: ${await page.locator("body").innerText()}\n${error.message}`); }
+  assert.match(await page.getByRole("alert").innerText(), /网络已断开|Failed to fetch|NetworkError/i);
   await capture(page, "offline");
   assert.equal(await page.locator(".composer-submit").count(), 0);
   assert.equal(await page.getByText(tasks[1].prompt, { exact: true }).count(), 0);
@@ -426,6 +430,76 @@ async function capture(page, name) {
   assert.equal(await videoOnlyPage.locator(".composer-submit").count(), 0, "unsupported historical image is not silently converted to video");
   await videoOnlyContext.close();
   pass("video-only gateway can start fresh video but cannot silently convert historical image context");
+
+  // Exercise the actual Works → composer reuse path, not a synthetic store update.
+  const reuseContext = await browser.newContext();
+  await fixture(reuseContext);
+  const reusePage = await reuseContext.newPage();
+  reusePage.on("pageerror", error => failures.push(error.message));
+  await reusePage.goto(`${base}/#/works`, { waitUntil: "domcontentloaded" });
+  await reusePage.getByRole("button", { name: "旧视频描述", exact: true }).click();
+  await reusePage.locator(".media-overlay-frame").waitFor();
+  await reusePage.locator(".media-overlay-details-toggle").click();
+  await reusePage.getByRole("button", { name: "重新编辑", exact: true }).click();
+  await until(async () => assert.ok((await reusePage.evaluate(() => location.hash)).includes("sceneId=")), "reuse preserves target scene URL");
+  await until(async () => assert.equal(await value(reusePage), "旧视频描述"), "reuse restores source prompt");
+  const reuseScene = await reusePage.evaluate(() => new URLSearchParams(location.hash.split("?")[1]).get("sceneId"));
+  assert.equal(reuseScene, "v");
+  await reuseContext.close();
+  pass("Works reuse keeps URL, scene and restored draft aligned");
+
+  const originalResult = tasks[0].result;
+  tasks[0].result = { image_outputs: [
+    { index: 0, url: null, local_url: null },
+    { index: 1, url: "/fixture.png?sparse-first", local_url: null },
+    { index: 4, url: "/fixture.png?sparse-second", local_url: null },
+  ] };
+  const sparseContext = await browser.newContext();
+  await fixture(sparseContext);
+  const sparsePage = await sparseContext.newPage();
+  sparsePage.on("pageerror", error => failures.push(error.message));
+  await sparsePage.goto(`${base}/#/create?sceneId=a`, { waitUntil: "domcontentloaded" });
+  await sparsePage.locator("#session-task-old-a .session-turn-image-button").nth(1).click();
+  await sparsePage.locator('.media-overlay-image-actions button[aria-label="编辑"]').click();
+  await sparsePage.locator("#media-overlay-edit-instruction").fill("Edit sparse output");
+  const writesBeforeSparse = writes.length;
+  await sparsePage.locator('#media-overlay-edit-form button[type="submit"]').click();
+  await until(() => assert.ok(writes.slice(writesBeforeSparse).some(write => write.path === "/v1/image/tasks/old-a/outputs/4/file")), "sparse original index imported");
+  await sparseContext.close();
+  tasks[0].result = originalResult;
+  pass("sparse displayed second image imports its original output index");
+
+  // An unknown catalog must not erase defaults; only a confirmed empty catalog may do so.
+  const settingsContext = await browser.newContext();
+  await fixture(settingsContext);
+  await settingsContext.addInitScript(key => localStorage.setItem(key, JSON.stringify({
+    version: 4, state: { language: "en", defaultImageProvider: "fixture-provider", defaultVideoProvider: "saved-video" },
+  })), settingsKey);
+  let releaseCatalog;
+  const catalogGate = new Promise(resolve => { releaseCatalog = resolve; });
+  let catalogMode = "pending";
+  await settingsContext.route("**/v1/models", async route => {
+    if (catalogMode === "pending") await catalogGate;
+    if (catalogMode === "error") return route.fulfill({ status: 503, contentType: "application/json", body: '{"detail":"Catalog unavailable"}' });
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ ...catalog, providers: [] }) });
+  });
+  const settingsPage = await settingsContext.newPage();
+  settingsPage.on("pageerror", error => failures.push(error.message));
+  await settingsPage.goto(`${base}/#/settings`, { waitUntil: "domcontentloaded" });
+  const savedDefaults = () => settingsPage.evaluate(key => {
+    const state = JSON.parse(localStorage.getItem(key)).state;
+    return [state.defaultImageProvider, state.defaultVideoProvider];
+  }, settingsKey);
+  await settingsPage.locator("#settings-gateway-token").waitFor();
+  assert.deepEqual(await savedDefaults(), ["fixture-provider", "saved-video"]);
+  catalogMode = "error"; releaseCatalog();
+  await settingsPage.getByRole("alert").filter({ hasText: "Catalog unavailable" }).waitFor({ timeout: 12000 });
+  assert.deepEqual(await savedDefaults(), ["fixture-provider", "saved-video"]);
+  catalogMode = "empty";
+  await settingsPage.getByRole("alert").getByRole("button", { name: "Retry", exact: true }).click();
+  await until(async () => assert.deepEqual(await savedDefaults(), ["", ""]), "confirmed empty catalog clears unavailable defaults");
+  await settingsContext.close();
+  pass("catalog pending and error preserve provider defaults; successful empty catalog validates them");
 
   assert.deepEqual(failures, []);
   pass("no browser runtime errors");

@@ -10,7 +10,7 @@ import { FIELD_STORAGE_PREFIX, SESSION_STORAGE_KEY, formatCostAmount } from "../
 import type { ProviderInfo, RetryMode } from "../types";
 
 interface Props {
-  providers: ProviderInfo[];
+  providers: ProviderInfo[] | undefined;
 }
 
 const SETTINGS_STORE_KEY = "scenewords_gateway_settings_v1";
@@ -31,12 +31,12 @@ export function SettingsPage(props: Props) {
   });
 
   const imageProviders = useMemo(
-    () => props.providers.filter((provider) => isImageProviderType(provider.type)),
+    () => props.providers?.filter((provider) => isImageProviderType(provider.type)),
     [props.providers],
   );
   const videoProviders = useMemo(
     () =>
-      props.providers.filter(
+      props.providers?.filter(
         (provider) =>
           !isImageProviderType(provider.type),
       ),
@@ -44,7 +44,7 @@ export function SettingsPage(props: Props) {
   );
 
   useEffect(() => {
-    if (!settings.defaultImageProvider) {
+    if (!imageProviders || !settings.defaultImageProvider) {
       return;
     }
     if (!imageProviders.some((provider) => provider.id === settings.defaultImageProvider)) {
@@ -53,7 +53,7 @@ export function SettingsPage(props: Props) {
   }, [imageProviders, settings.defaultImageProvider, settings.setSettings]);
 
   useEffect(() => {
-    if (!settings.defaultVideoProvider) {
+    if (!videoProviders || !settings.defaultVideoProvider) {
       return;
     }
     if (!videoProviders.some((provider) => provider.id === settings.defaultVideoProvider)) {

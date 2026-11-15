@@ -62,6 +62,12 @@ async function fixture(context, state) {
     if (state.hold === p) await state.gate;
     if (request.method() !== "GET") {
       state.writes.push({ path: p, body: request.postData() });
+      if (request.method() === "DELETE" && p.startsWith("/v1/image/tasks/")) {
+        const id = p.split("/").at(-1);
+        if (id === state.deleteFailure) return json({ detail: "Fixture deletion failed" }, 503);
+        state.deleted.add(id);
+        return json({});
+      }
       if (p === "/v1/subjects" || p === "/v1/subjects/subject") return json({ ...subject, ...request.postDataJSON() });
       if (p.includes("/outputs/") || p === "/v1/files") return json({ file_id: "ref", url: "/v1/files/ref", original_name: "vase.png", mime_type: "image/png", size_bytes: 1024 });
       if (p.endsWith("/generations") || p.endsWith("/retry")) return json(task("accepted", 5, "queued"));
@@ -72,7 +78,7 @@ async function fixture(context, state) {
     if (p === "/v1/scenes/scene") return json({ ...scene, generations: [{ generation_id: "generation", asset_type: "image", versions: tasks }] });
     if (p === "/v1/subjects") return json(state.empty ? [] : [subject]);
     if (p === "/v1/tasks/summary") return json({ charged_cost_total: 0.3, pending_estimated_cost_total: 0.12, currency: "USD" });
-    if (p.endsWith("/tasks")) return json(state.empty || p.includes("/video/") ? [] : tasks);
+    if (p.endsWith("/tasks")) return json(state.empty || p.includes("/video/") ? [] : tasks.filter(task => !state.deleted.has(task.task_id)));
     if (p.includes("/tasks/")) return json(tasks.find(task => p.endsWith(task.task_id)) || tasks[0]);
     throw new Error(`Unexpected read ${p}`);
   });
@@ -102,7 +108,7 @@ async function navigate(page, route) { await page.goto(`${base}/#/${route}`); aw
     { name: "tablet", width: 1024, height: 1100, language: "en", theme: "light", font: 16 },
   ];
   for (const variant of matrix) {
-    const state = { writes: [], empty: false };
+    const state = { writes: [], empty: false, deleted: new Set() };
     const context = await browser.newContext({ viewport: { width: variant.width, height: variant.height }, reducedMotion: "reduce" });
     await fixture(context, state);
     await context.addInitScript(variant => {
@@ -181,8 +187,25 @@ async function navigate(page, route) { await page.goto(`${base}/#/${route}`); aw
     await geometry(page, `${variant.name}/selection`); await shot(page, `${variant.name}-selection`);
     const selectionBounds = await page.locator(".select-bar").boundingBox();
     assert.ok(selectionBounds.x >= 0 && selectionBounds.x + selectionBounds.width <= variant.width && selectionBounds.y + selectionBounds.height <= variant.height - 34 + 1);
-    if (variant.width <= 640) await page.locator(".app-topbar-more > button").click();
-    await page.getByRole("button", { name: /^(完成|Done)$/ }).click();
+    if (variant.name === "large-text") {
+      state.deleteFailure = "one";
+      await page.getByRole("button", { name: "Select all", exact: true }).click();
+      page.once("dialog", dialog => dialog.accept());
+      await page.getByRole("group", { name: "Select" }).getByRole("button", { name: "Delete", exact: true }).click();
+      await page.getByRole("alert").filter({ hasText: "Fixture deletion failed" }).waitFor();
+      await until(async () => assert.equal(await page.getByRole("group", { name: "Select" }).getByRole("button", { name: "Delete", exact: true }).isEnabled(), true), "partial delete settles");
+      assert.ok((await page.getByRole("alert").innerText()).includes("Deleted 1 items"));
+      assert.ok(state.deleted.has("two"));
+      await geometry(page, `${variant.name}/partial-delete`); await shot(page, `${variant.name}-partial-delete`);
+      state.deleteFailure = null;
+      state.deleted.clear();
+      state.writes.length = 0;
+      await page.reload();
+      await page.locator(".asset-tile").first().waitFor();
+    } else {
+      if (variant.width <= 640) await page.locator(".app-topbar-more > button").click();
+      await page.getByRole("button", { name: /^(完成|Done)$/ }).click();
+    }
     await page.locator(".asset-tile").filter({ has: page.locator("img") }).first().click();
     await page.locator(".media-overlay-frame").waitFor();
     await page.locator(".media-overlay-details-toggle").click();

@@ -62,6 +62,7 @@ import {
   durationOptionsFromField,
   cleanComposerStorage,
   errorMessage,
+  extractImageOutputs,
   extractImageUrls,
   extractVideoUrl,
   fieldKey,
@@ -1155,7 +1156,6 @@ export function CreatePage(props: Props) {
           : t("create.hintReusedDraft"),
         "info",
       );
-      navigate("/create");
     }
 
     const launchParams = new URLSearchParams(location.search);
@@ -2047,7 +2047,8 @@ export function CreatePage(props: Props) {
               <div className="skeleton mt-4 h-48 w-full rounded-[var(--radius-lg)]" />
             </div>
           ) : conversationVersions.map((version) => {
-            const images = version.status === "succeeded" && version.asset_type === "image" ? extractImageUrls(version) : [];
+            const imageOutputs = version.status === "succeeded" && version.asset_type === "image" ? extractImageOutputs(version) : [];
+            const images = imageOutputs.map((output) => output.url);
             const videoUrl = version.status === "succeeded" && version.asset_type === "video" ? extractVideoUrl(version) : null;
             const mediaUrls = videoUrl ? [videoUrl] : images;
             const taskActions = buildMediaSidebarActions({
@@ -2082,13 +2083,13 @@ export function CreatePage(props: Props) {
                   <div className="session-message-group session-result-card" data-multiple={images.length > 1}>
                 {images.length ? (
                   <div className="session-turn-images">
-                    {images.map((url) => {
+                    {imageOutputs.map(({ url, index }) => {
                       const item = sessionImageItems.find(
-                        (candidate) => candidate.taskId === version.task_id && candidate.url === url,
+                        (candidate) => candidate.taskId === version.task_id && candidate.imageIndex === index,
                       );
                       return (
                         <SessionImage
-                          key={url}
+                          key={index}
                           task={version}
                           src={url}
                           statusLabel={statusLabel(version)}
@@ -2139,7 +2140,9 @@ export function CreatePage(props: Props) {
                         highResolutionCandidateMutation.reset();
                         regenerateMutation.mutate(version);
                       } : version.status === "failed" ? () => retryMutation.mutate(version) : undefined}
-                      onImageAction={images.length ? (action, imageIndex) => {
+                      onImageAction={images.length ? (action, position) => {
+                        const imageIndex = imageOutputs[position]?.index;
+                        if (imageIndex === undefined) return;
                         if (action === "highResolutionCandidate") {
                           if (!catalog) return;
                           regenerateMutation.reset();

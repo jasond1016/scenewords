@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { fetchCatalog } from "../src/api";
+import { fetchCatalog, fetchResultImage } from "../src/api";
+import { buildLightboxItems } from "../src/lightbox";
 import { prepareMediaFile, shareMedia } from "../src/mediaExport";
 import { MediaDetailSidebar } from "../src/components/MediaDetailSidebar";
 import { MediaOverlayEditComposer, MediaOverlayImageActions, MediaOverlayResizeMenu } from "../src/components/MediaOverlayActions";
@@ -32,6 +33,48 @@ const task: VideoTaskDetail = {
   subject_bindings: [], estimated_cost: null, actual_cost: null, currency: null,
   cost_source: "unknown", result: null, error: null,
 };
+
+test("lightbox keeps sparse original output indices and stable identity when URLs change", () => {
+  const imageTask = { ...task, result: { image_outputs: [
+    { index: 0, url: null, local_url: null },
+    { index: 1, url: "https://cdn.example/second.png", local_url: null },
+    { index: 2, url: "https://cdn.example/third.png", local_url: "/v1/assets/a/image_3.png" },
+  ] } };
+  const items = buildLightboxItems([imageTask], "image");
+  assert.deepEqual(items.map(item => item.imageIndex), [1, 2]);
+  assert.deepEqual(items.map(item => item.url), ["https://cdn.example/second.png", "/v1/assets/a/image_3.png"]);
+  const changed = buildLightboxItems([{ ...imageTask, result: { image_outputs: [
+    { index: 1, url: "https://cdn.example/refreshed.png", local_url: null },
+    { index: 2, url: "https://cdn.example/third.png", local_url: null },
+  ] } }], "image");
+  assert.deepEqual(changed.map(item => item.key), items.map(item => item.key));
+});
+
+test("result image credentials stay on gateway assets and cannot follow redirects", async (t) => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  t.after(() => {
+    if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {
+    location: { href: "https://studio.test/create", origin: "https://studio.test" },
+  } });
+  const calls: RequestInit[] = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    calls.push(init ?? {});
+    return new Response("image");
+  });
+  const signal = new AbortController().signal;
+  await fetchResultImage("/v1/assets/task/image.png", "test-token", signal);
+  await fetchResultImage("https://provider.test/image.png", "test-token", signal);
+  await fetchResultImage("/fixture.png", "test-token", signal);
+  assert.equal(new Headers(calls[0].headers).get("authorization"), "Bearer test-token");
+  assert.equal(calls[0].redirect, "error");
+  for (const call of calls.slice(1)) {
+    assert.equal(new Headers(call.headers).get("authorization"), null);
+    assert.equal(call.credentials, "omit");
+  }
+});
 
 function operation(id: string, referenceKey: string): ProviderModelOperationInfo {
   const field = {

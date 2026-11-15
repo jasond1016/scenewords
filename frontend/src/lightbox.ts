@@ -1,6 +1,7 @@
 import type { Slide } from "yet-another-react-lightbox";
 import type { VideoTaskDetail } from "./types";
 import {
+  extractImageOutputs,
   extractImageUrls,
   extractVideoUrl,
 } from "./utils";
@@ -62,8 +63,8 @@ export function buildLightboxItems(
         });
         continue;
       }
-      const urls = extractImageUrls(task);
-      if (!urls.length) {
+      const outputs = extractImageOutputs(task);
+      if (!outputs.length) {
         items.push({
           key: `${task.task_id}_expired`,
           taskId: task.task_id,
@@ -72,9 +73,9 @@ export function buildLightboxItems(
         });
         continue;
       }
-      urls.forEach((url, index) => {
+      outputs.forEach(({ url, index }) => {
         items.push({
-          key: `${task.task_id}_img_${index}_${url}`,
+          key: `${task.task_id}_img_${index}`,
           taskId: task.task_id,
           url,
           kind: "image",

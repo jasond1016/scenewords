@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowRight,
@@ -17,6 +17,7 @@ import {
   addSubjectReferenceFromTask,
   createSubject,
   deleteSubject,
+  fetchResultImage,
   fetchSubjects,
   updateSubject,
   uploadFile,
@@ -32,7 +33,7 @@ import type {
   SubjectReference,
   VideoTaskDetail,
 } from "../types";
-import { extractImageUrls } from "../utils";
+import { extractImageOutputs } from "../utils";
 
 interface PendingReference {
   file: File;
@@ -45,6 +46,9 @@ const KIND_ICONS = {
   object: Cube,
   location: MapPin,
 };
+
+// Writes can outlive this page, including navigation away and back.
+const subjectWrites = new Map<string | symbol, "save" | "delete" | "collect">();
 
 export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
   const { locale, t } = useI18n();
@@ -70,6 +74,30 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
   const editorRef = useRef<HTMLDialogElement>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
   const editorTriggerRef = useRef<HTMLElement | null>(null);
+  const editorInstance = useRef(0);
+  const newSubjectKey = useRef(Symbol());
+  const [, setWriteVersion] = useState(0);
+  const [staleEditor, setStaleEditor] = useState(false);
+  const pendingReferencesRef = useRef(pendingReferences);
+  pendingReferencesRef.current = pendingReferences;
+
+  useEffect(() => {
+    const unsubscribe = useAppSettingsStore.subscribe((state, previous) => {
+      if (state.gatewayToken !== previous.gatewayToken) {
+        editorInstance.current += 1;
+        setShowEditor(false);
+      }
+    });
+    return () => {
+      unsubscribe();
+      editorInstance.current += 1;
+    };
+  }, []);
+
+  const closeEditor = () => {
+    editorInstance.current += 1;
+    setShowEditor(false);
+  };
 
   useEffect(() => {
     if (!showEditor) return;
@@ -83,6 +111,8 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
   }, [showEditor]);
 
   const resetEditor = (subject?: SubjectAsset) => {
+    editorInstance.current += 1;
+    newSubjectKey.current = Symbol();
     editorTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setEditing(subject ?? null);
     setKind(subject?.kind ?? "character");
@@ -93,11 +123,54 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
     setExistingReferences(subject?.references ?? []);
     setPendingReferences([]);
     setError("");
+    // A draft opened while a write is in flight cannot safely overwrite its result.
+    setStaleEditor(!!subject && subjectWrites.has(JSON.stringify([token, subject.subject_id])));
     setShowEditor(true);
   };
 
-  const saveMutation = useMutation({
-    mutationFn: async () => {
+  const writeKey = editing ? JSON.stringify([token, editing.subject_id]) : newSubjectKey.current;
+  const activeWrite = subjectWrites.get(writeKey);
+
+  const runWrite = async (
+    operation: "save" | "delete" | "collect",
+    action: () => Promise<SubjectAsset | void>,
+  ) => {
+    if (staleEditor || subjectWrites.has(writeKey)) return;
+    const instance = editorInstance.current;
+    const requestToken = token;
+    const current = () => editorInstance.current === instance && useAppSettingsStore.getState().gatewayToken === requestToken;
+    subjectWrites.set(writeKey, operation);
+    setWriteVersion((version) => version + 1);
+    setError("");
+    try {
+      const result = await action();
+      if (operation === "collect" && result && current()) {
+        const previousIds = new Set(editing?.references.map((reference) => reference.reference_id));
+        const additions = result.references.filter((reference) => !previousIds.has(reference.reference_id));
+        setEditing((subject) => current() ? result : subject);
+        setExistingReferences((items) => {
+          if (!current()) return items;
+          const ids = new Set(items.map((reference) => reference.reference_id));
+          let hasPrimary = items.some((reference) => reference.is_primary) || pendingReferencesRef.current.some((reference) => reference.isPrimary);
+          return [...items, ...additions.filter((reference) => !ids.has(reference.reference_id)).map((reference) => {
+            const isPrimary = reference.is_primary && !hasPrimary;
+            hasPrimary ||= isPrimary;
+            return { ...reference, is_primary: isPrimary };
+          })];
+        });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["subjects", requestToken] });
+      if (operation !== "collect" && current()) closeEditor();
+    } catch (reason) {
+      if (current()) setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      subjectWrites.delete(writeKey);
+      setWriteVersion((version) => version + 1);
+    }
+  };
+
+  const save = () => {
+    void runWrite("save", async () => {
       const cleanName = name.trim();
       if (!cleanName) {
         throw new Error(isZh ? "请输入主体名称。" : "Enter a subject name.");
@@ -129,46 +202,22 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
       return editing
         ? updateSubject(editing.subject_id, payload, token)
         : createSubject(payload, token);
-    },
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["subjects", token] });
-      setShowEditor(false);
-    },
-    onError: (reason) => setError(reason instanceof Error ? reason.message : String(reason)),
-  });
+    });
+  };
 
-  const removeMutation = useMutation({
-    mutationFn: (subjectId: string) => deleteSubject(subjectId, token),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["subjects", token] });
-      setShowEditor(false);
-    },
-    onError: (reason) => setError(reason instanceof Error ? reason.message : String(reason)),
-  });
-
-  const collectMutation = useMutation({
-    mutationFn: (input: { taskId: string; imageIndex: number; role: string }) => {
-      if (!editing) {
-        throw new Error("Missing subject");
-      }
-      return addSubjectReferenceFromTask(
-        editing.subject_id,
-        {
-          task_id: input.taskId,
-          image_index: input.imageIndex,
-          role: input.role,
-          is_primary: existingReferences.length === 0,
-        },
-        token,
-      );
-    },
-    onSuccess: async (subject) => {
-      setEditing(subject);
-      setExistingReferences(subject.references);
-      await queryClient.invalidateQueries({ queryKey: ["subjects", token] });
-    },
-    onError: (reason) => setError(reason instanceof Error ? reason.message : String(reason)),
-  });
+  const collect = (input: { taskId: string; imageIndex: number; role: string }) => {
+    if (!editing) return;
+    void runWrite("collect", () => addSubjectReferenceFromTask(
+      editing.subject_id,
+      {
+        task_id: input.taskId,
+        image_index: input.imageIndex,
+        role: input.role,
+        is_primary: !existingReferences.some((reference) => reference.is_primary) && !pendingReferences.some((reference) => reference.isPrimary),
+      },
+      token,
+    ));
+  };
 
   const generatedCandidates = editing
     ? tasks
@@ -179,13 +228,13 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
             task.subject_bindings.some((binding) => binding.subject_id === editing.subject_id),
         )
         .flatMap((task) =>
-          extractImageUrls(task).map((url, imageIndex) => ({ task, url, imageIndex })),
+          extractImageOutputs(task).map(({ url, index }) => ({ task, url, imageIndex: index })),
         )
     : [];
 
   const generateReference = (role: string) => {
     if (!editing) return;
-    setShowEditor(false);
+    closeEditor();
     navigate(
       `/create?subjectId=${encodeURIComponent(editing.subject_id)}&subjectRole=${encodeURIComponent(role)}`,
     );
@@ -325,21 +374,22 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
           ref={editorRef}
           aria-labelledby="subject-editor-title"
           className="fixed inset-0 m-0 h-dvh max-h-none w-screen max-w-none items-end justify-center border-0 bg-[var(--c-overlay-scrim)] p-0 open:flex sm:items-center sm:p-6"
-          onCancel={() => setShowEditor(false)}
-          onMouseDown={(event) => { if (event.target === event.currentTarget) setShowEditor(false); }}
+          onCancel={closeEditor}
+          onMouseDown={(event) => { if (event.target === event.currentTarget) closeEditor(); }}
         >
           <form
             className="subject-editor max-h-[92dvh] w-full min-w-0 max-w-3xl overflow-y-auto rounded-t-3xl border border-border bg-[var(--c-surface)] shadow-[var(--shadow-overlay)] sm:rounded-3xl"
             onMouseDown={(event) => event.stopPropagation()}
-            onSubmit={(event: FormEvent) => { event.preventDefault(); saveMutation.mutate(); }}
+            onSubmit={(event: FormEvent) => { event.preventDefault(); save(); }}
           >
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <h2 id="subject-editor-title" className="m-0 text-heading">{editing ? (isZh ? "编辑主体" : "Edit subject") : (isZh ? "新建主体" : "New subject")}</h2>
               </div>
-              <button type="button" className="topbar-icon-btn" aria-label={t("common.close")} onClick={() => setShowEditor(false)}><X size={20} /></button>
+              <button type="button" className="topbar-icon-btn" aria-label={t("common.close")} onClick={closeEditor}><X size={20} /></button>
             </div>
 
+            <fieldset disabled={staleEditor || activeWrite === "save" || activeWrite === "delete"} className="m-0 min-w-0 border-0 p-0">
             <div className="mt-6 grid gap-5 sm:grid-cols-2">
               <label className="flex flex-col gap-2 text-sm font-medium text-[var(--c-text)]">
                 {isZh ? "类型" : "Type"}
@@ -438,9 +488,9 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
                           <button
                             type="button"
                             className="btn-secondary w-full text-xs"
-                            disabled={collectMutation.isPending}
+                            disabled={!!activeWrite || staleEditor}
                             onClick={() =>
-                              collectMutation.mutate({
+                              collect({
                                 taskId: task.task_id,
                                 imageIndex,
                                 role: existingReferences.length ? (isZh ? "AI 派生参考" : "AI-derived reference") : (isZh ? "身份锚点" : "Identity anchor"),
@@ -487,17 +537,19 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
                 />
               ))}
             </div>
+            </fieldset>
 
             {error ? <p role="alert" className="mt-4 text-sm text-[var(--c-error-text)]">{error}</p> : null}
+            {staleEditor ? <p role="alert" className="mt-4 text-sm text-[var(--c-error-text)]">{isZh ? "请等待主体更新完成，然后关闭并重新打开。" : "Wait for the subject update to finish, then close and reopen it."}</p> : null}
             <div className="mt-7 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-5">
               {editing ? (
                 <button
                   type="button"
                   className="btn-ghost text-[var(--c-error-text)]"
-                  disabled={removeMutation.isPending}
+                  disabled={!!activeWrite || staleEditor}
                   onClick={() => {
                     if (window.confirm(isZh ? `删除“${editing.name}”？参考图片文件会保留。` : `Delete “${editing.name}”? Uploaded files will remain.`)) {
-                      removeMutation.mutate(editing.subject_id);
+                      void runWrite("delete", () => deleteSubject(editing.subject_id, token));
                     }
                   }}
                 >
@@ -505,9 +557,9 @@ export function SubjectsPage({ tasks }: { tasks: VideoTaskDetail[] }) {
                 </button>
               ) : <span />}
               <div className="flex flex-wrap gap-2">
-                <button type="button" className="btn-secondary min-h-11" onClick={() => setShowEditor(false)}>{isZh ? "取消" : "Cancel"}</button>
-                <button type="submit" className="btn-primary min-h-11" disabled={saveMutation.isPending}>
-                  {saveMutation.isPending ? (isZh ? "保存中…" : "Saving…") : (isZh ? "保存主体" : "Save subject")}
+                <button type="button" className="btn-secondary min-h-11" onClick={closeEditor}>{isZh ? "取消" : "Cancel"}</button>
+                <button type="submit" className="btn-primary min-h-11" disabled={!!activeWrite || staleEditor}>
+                  {activeWrite === "save" ? (isZh ? "保存中…" : "Saving…") : (isZh ? "保存主体" : "Save subject")}
                 </button>
               </div>
             </div>
@@ -561,14 +613,14 @@ function AuthenticatedResultImage(props: { url: string; token: string; alt: stri
   useEffect(() => {
     const controller = new AbortController();
     let objectUrl = "";
-    const headers = new Headers();
-    if (props.token.trim()) headers.set("Authorization", `Bearer ${props.token.trim()}`);
-    fetch(props.url, { headers, signal: controller.signal })
+    setSource("");
+    fetchResultImage(props.url, props.token, controller.signal)
       .then((response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.blob();
       })
       .then((blob) => {
+        if (controller.signal.aborted) return;
         objectUrl = URL.createObjectURL(blob);
         setSource(objectUrl);
       })

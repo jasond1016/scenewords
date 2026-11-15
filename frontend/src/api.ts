@@ -16,6 +16,20 @@ import type {
 
 export type TasksView = "full" | "summary";
 
+/** Never send gateway credentials to a provider URL or through a redirect. */
+export function fetchResultImage(url: string, token: string, signal: AbortSignal): Promise<Response> {
+  const target = new URL(url, window.location.href);
+  const gatewayAsset = target.origin === window.location.origin && target.pathname.startsWith("/v1/assets/");
+  const headers = new Headers();
+  if (gatewayAsset && token.trim()) headers.set("Authorization", `Bearer ${token.trim()}`);
+  return fetch(target.href, {
+    headers,
+    signal,
+    credentials: gatewayAsset ? "same-origin" : "omit",
+    redirect: gatewayAsset ? "error" : "follow",
+  });
+}
+
 function toErrorMessage(detail: unknown, fallback: string): string {
   if (typeof detail === "string") {
     return detail;
