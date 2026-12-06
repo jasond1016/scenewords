@@ -31,6 +31,24 @@ export interface CreateDraft {
   modificationInstruction?: string;
 }
 
+export const PERSISTED_DEFAULTS = {
+  gatewayToken: "",
+  defaultImageProvider: "",
+  defaultVideoProvider: "",
+  defaultRatio: "16:9" as "16:9" | "9:16",
+  defaultDurationSec: 8,
+  defaultQuality: "standard",
+  restoreLastSession: true,
+  retryModeDefault: "same_seed" as RetryMode,
+  showBothRetryActions: true,
+  currency: "USD",
+  savePromptHistory: true,
+  historyRetentionDays: 90,
+  providerDefaults: {} as Record<string, ProviderGenerationDefaults>,
+  language: "system" as LanguagePreference,
+  theme: "system" as "light" | "dark" | "system",
+};
+
 export interface AppSettingsState {
   gatewayToken: string;
   defaultImageProvider: string;
@@ -57,61 +75,38 @@ export interface AppSettingsState {
   setPendingReuseError: (error: string | null) => void;
 }
 
-const defaults: Omit<
-  AppSettingsState,
-  "setSettings" | "setPendingReuseDraft" | "setPendingReuseLoading" | "setPendingReuseError"
-> = {
-  gatewayToken: "",
-  defaultImageProvider: "",
-  defaultVideoProvider: "",
-  defaultRatio: "16:9",
-  defaultDurationSec: 8,
-  defaultQuality: "standard",
-  restoreLastSession: true,
-  retryModeDefault: "same_seed",
-  showBothRetryActions: true,
-  currency: "USD",
-  savePromptHistory: true,
-  historyRetentionDays: 90,
-  providerDefaults: {},
-  language: "system",
-  theme: "system",
-  pendingReuseDraft: null,
-  pendingReuseLoading: false,
-  pendingReuseError: null,
-  reuseRevision: 0,
-};
+const LEGACY_KEYS = [
+  "notifyOnSuccess", "notifyOnFailure", "notifySound", "notifyBadge", "costMode",
+  "showEstimatedCostPreSubmit", "showActualCostPostDone", "pricingVersion",
+  "defaultNegativePrompt", "pendingReuseDraft",
+];
 
-const SETTINGS_STORAGE_VERSION = 4;
-
-function stripLegacyNotificationSettings(
-  state: Record<string, unknown>,
-): Record<string, unknown> {
+function stripLegacyNotificationSettings(state: Record<string, unknown>): Record<string, unknown> {
   const rest = { ...state };
-  delete rest.notifyOnSuccess;
-  delete rest.notifyOnFailure;
-  delete rest.notifySound;
-  delete rest.notifyBadge;
-  delete rest.costMode;
-  delete rest.showEstimatedCostPreSubmit;
-  delete rest.showActualCostPostDone;
-  delete rest.pricingVersion;
-  delete rest.defaultNegativePrompt;
+  for (const key of LEGACY_KEYS) delete rest[key];
   if (rest.providerDefaults && typeof rest.providerDefaults === "object") {
-    rest.providerDefaults = Object.fromEntries(Object.entries(rest.providerDefaults).map(([id, value]) => {
-      const { defaultNegativePrompt: _, ...defaults } = value as Record<string, unknown>;
-      return [id, defaults];
-    }));
+    rest.providerDefaults = Object.fromEntries(
+      Object.entries(rest.providerDefaults).map(([id, value]) => {
+        const { defaultNegativePrompt: _, ...defaults } = value as Record<string, unknown>;
+        return [id, defaults];
+      }),
+    );
   }
-  // Drafts are transient; never resurrect an old persisted provider payload.
-  delete rest.pendingReuseDraft;
   return rest;
+}
+
+export function isDarkTheme(theme: AppSettingsState["theme"]): boolean {
+  return theme === "dark" || (theme === "system" && typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches);
 }
 
 export const useAppSettingsStore = create<AppSettingsState>()(
   persist(
     (set) => ({
-      ...defaults,
+      ...PERSISTED_DEFAULTS,
+      pendingReuseDraft: null,
+      pendingReuseLoading: false,
+      pendingReuseError: null,
+      reuseRevision: 0,
       setSettings: (partial) =>
         set((state) => ({
           ...state,
@@ -120,44 +115,23 @@ export const useAppSettingsStore = create<AppSettingsState>()(
             ? { reuseRevision: state.reuseRevision + 1, pendingReuseDraft: null, pendingReuseLoading: false, pendingReuseError: null }
             : {}),
         })),
-      setPendingReuseDraft: (draft) => set(() => ({ pendingReuseDraft: draft ? {
-        ...draft,
-        negativePrompt: "",
-        fps: null,
-        seed: null,
-        providerOptions: sanitizeComposerOptions(draft.providerOptions),
-      } : null })),
+      setPendingReuseDraft: (draft) => set(() => ({
+        pendingReuseDraft: draft
+          ? { ...draft, negativePrompt: "", fps: null, seed: null, providerOptions: sanitizeComposerOptions(draft.providerOptions) }
+          : null,
+      })),
       setPendingReuseLoading: (loading) => set((state) => ({ pendingReuseLoading: loading, reuseRevision: state.reuseRevision + 1 })),
       setPendingReuseError: (error) => set(() => ({ pendingReuseError: error })),
     }),
     {
       name: "scenewords_gateway_settings_v1",
-      version: SETTINGS_STORAGE_VERSION,
-      migrate: (persistedState) => {
-        if (!persistedState || typeof persistedState !== "object") {
-          return persistedState as unknown as AppSettingsState;
-        }
-        return stripLegacyNotificationSettings(
-          persistedState as Record<string, unknown>,
-        ) as unknown as AppSettingsState;
-      },
-      partialize: (state) => ({
-        gatewayToken: state.gatewayToken,
-        defaultImageProvider: state.defaultImageProvider,
-        defaultVideoProvider: state.defaultVideoProvider,
-        defaultRatio: state.defaultRatio,
-        defaultDurationSec: state.defaultDurationSec,
-        defaultQuality: state.defaultQuality,
-        restoreLastSession: state.restoreLastSession,
-        retryModeDefault: state.retryModeDefault,
-        showBothRetryActions: state.showBothRetryActions,
-        currency: state.currency,
-        savePromptHistory: state.savePromptHistory,
-        historyRetentionDays: state.historyRetentionDays,
-        providerDefaults: state.providerDefaults,
-        language: state.language,
-        theme: state.theme,
-      }),
+      version: 4,
+      migrate: (persisted) =>
+        persisted && typeof persisted === "object"
+          ? (stripLegacyNotificationSettings(persisted as Record<string, unknown>) as unknown as AppSettingsState)
+          : (persisted as unknown as AppSettingsState),
+      partialize: (state) =>
+        Object.fromEntries(Object.keys(PERSISTED_DEFAULTS).map((k) => [k, state[k as keyof typeof PERSISTED_DEFAULTS]])) as unknown as AppSettingsState,
     },
   ),
 );

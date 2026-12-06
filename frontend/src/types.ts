@@ -1,24 +1,13 @@
 export type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
 export type AssetType = "video" | "image";
-
 export type RetryMode = "same_seed" | "new_seed";
-
-export interface ProviderOperationOption {
-  value: string;
-  label: string;
-}
-
+export type ResolutionTier = "1k" | "2k" | "4k" | "720p";
+export type SubjectKind = "character" | "object" | "location";
 export type ProviderFieldInputType =
-  | "text"
-  | "textarea"
-  | "number"
-  | "select"
-  | "boolean"
-  | "password"
-  | "json"
-  | "string_list"
-  | "file"
-  | "file_list";
+  | "text" | "textarea" | "number" | "select" | "boolean"
+  | "password" | "json" | "string_list" | "file" | "file_list";
+
+export interface ProviderOperationOption { value: string; label: string; }
 
 export interface ProviderOperationField {
   key: string;
@@ -46,7 +35,7 @@ export interface ProviderModelOperationInfo {
 export interface ProviderModelInfo {
   name: string;
   display_name: string;
-  routing_goal?: { resolution_tier: "1k" | "2k" | "4k" | "720p" } | null;
+  routing_goal?: { resolution_tier: ResolutionTier } | null;
   is_default: boolean;
   operations: ProviderModelOperationInfo[];
 }
@@ -68,7 +57,7 @@ export interface ProviderCatalogResponse {
 export interface VideoGenerationRequest {
   provider: string;
   model: string;
-  resolution_tier?: "1k" | "2k" | "4k" | "720p";
+  resolution_tier?: ResolutionTier;
   routing_budget?: number;
   operation?: string | null;
   scene_id?: string | null;
@@ -85,8 +74,6 @@ export interface VideoGenerationRequest {
   subject_bindings?: SubjectBindingSnapshot[];
 }
 
-export type SubjectKind = "character" | "object" | "location";
-
 export interface SubjectBindingSnapshot {
   subject_id: string;
   kind: SubjectKind;
@@ -96,11 +83,7 @@ export interface SubjectBindingSnapshot {
   reference_file_ids: string[];
 }
 
-export interface SubjectReferenceInput {
-  file_id: string;
-  role: string;
-  is_primary: boolean;
-}
+export interface SubjectReferenceInput { file_id: string; role: string; is_primary: boolean; }
 
 export interface SubjectReference extends SubjectReferenceInput {
   reference_id: string;
@@ -144,7 +127,7 @@ export interface VideoTaskResponse {
 export interface VideoTaskDetail extends VideoTaskResponse {
   operation: string | null;
   image_context?: VideoGenerationRequest["image_context"];
-  routing?: { goal: { resolution_tier: "1k" | "2k" | "4k" | "720p"; resolution: string | null }; intent?: VideoGenerationRequest; [key: string]: unknown } | null;
+  routing?: { goal: { resolution_tier: ResolutionTier; resolution: string | null }; intent?: VideoGenerationRequest; [key: string]: unknown } | null;
   provider_job_id?: string | null;
   provider_status?: string | null;
   provider_query_endpoint?: string | null;
@@ -164,11 +147,7 @@ export interface VideoTaskDetail extends VideoTaskResponse {
   error: Record<string, unknown> | null;
 }
 
-export interface RetryTaskRequest {
-  retry_mode: RetryMode;
-  routing_mode?: "auto" | "exact";
-  prompt?: string | null;
-}
+export interface RetryTaskRequest { retry_mode: RetryMode; routing_mode?: "auto" | "exact"; prompt?: string | null; }
 
 export interface PricingEntry {
   provider: string;
@@ -192,10 +171,7 @@ export interface TaskCostSummary {
   currency: string;
 }
 
-export interface TaskPageResult {
-  tasks: VideoTaskDetail[];
-  has_more: boolean;
-}
+export interface TaskPageResult { tasks: VideoTaskDetail[]; has_more: boolean; }
 
 export interface UploadedFileResponse {
   file_id: string;
@@ -217,13 +193,5 @@ export interface Scene {
   updated_at: string;
 }
 
-export interface SceneGeneration {
-  generation_id: string;
-  asset_type: AssetType;
-  created_at: string;
-  versions: VideoTaskDetail[];
-}
-
-export interface SceneDetail extends Scene {
-  generations: SceneGeneration[];
-}
+export interface SceneGeneration { generation_id: string; asset_type: AssetType; created_at: string; versions: VideoTaskDetail[]; }
+export interface SceneDetail extends Scene { generations: SceneGeneration[]; }

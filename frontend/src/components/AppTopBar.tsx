@@ -1,56 +1,25 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, DotsThree } from "@phosphor-icons/react";
 import { useI18n } from "../i18n";
-import { useAppSettingsStore } from "../state";
+import { isDarkTheme, useAppSettingsStore } from "../state";
 
-const HeaderSlotContext = createContext<{
-  header: HTMLElement | null;
-  mobileMenu: HTMLElement | null;
-}>({ header: null, mobileMenu: null });
+const HeaderSlotContext = createContext<{ header: HTMLElement | null; mobileMenu: HTMLElement | null }>({
+  header: null, mobileMenu: null,
+});
 
 export const HeaderSlotProvider = HeaderSlotContext.Provider;
 
 /** Renders its children into the right side of the standard top bar. */
-export function HeaderActions({
-  children,
-  mobileMenu = false,
-}: {
-  children: ReactNode;
-  mobileMenu?: boolean;
-}) {
+export function HeaderActions({ children, mobileMenu = false }: { children: ReactNode; mobileMenu?: boolean }) {
   const slots = useContext(HeaderSlotContext);
   const slot = mobileMenu ? slots.mobileMenu ?? slots.header : slots.header;
-  const content = mobileMenu ? (
-    <div className="app-topbar-menu-action">{children}</div>
-  ) : children;
-  return slot ? createPortal(content, slot) : null;
-}
-
-function isWorksPath(pathname: string): boolean {
-  return pathname.startsWith("/works");
-}
-
-function QueueDot({ count }: { count: number }) {
-  if (count <= 0) {
-    return null;
-  }
-  return <span className="topbar-queue-dot tabular-nums">{count}</span>;
+  return slot ? createPortal(mobileMenu ? <div className="app-topbar-menu-action">{children}</div> : children, slot) : null;
 }
 
 function PrimaryNavigation({ sidebarVisible = false, inProgressCount = 0, returnSessionId }: {
-  sidebarVisible?: boolean;
-  inProgressCount?: number;
-  returnSessionId?: string;
+  sidebarVisible?: boolean; inProgressCount?: number; returnSessionId?: string;
 }) {
   const { t } = useI18n();
   const location = useLocation();
@@ -66,15 +35,14 @@ function PrimaryNavigation({ sidebarVisible = false, inProgressCount = 0, return
     const trailing = header?.querySelector<HTMLElement>(".app-topbar-trailing");
     if (!nav || !header || !leading || !trailing) return;
     const measure = () => {
-      const bounds = header.getBoundingClientRect();
-      const center = (bounds.left + bounds.right) / 2;
+      const b = header.getBoundingClientRect();
+      const center = (b.left + b.right) / 2;
       const gap = parseFloat(getComputedStyle(header).columnGap);
-      const available = 2 * Math.min(center - leading.getBoundingClientRect().right - gap,
-        trailing.getBoundingClientRect().left - center - gap);
-      setFits(nav.getClientRects().length > 0 && nav.getBoundingClientRect().width <= available);
+      const avail = 2 * Math.min(center - leading.getBoundingClientRect().right - gap, trailing.getBoundingClientRect().left - center - gap);
+      setFits(nav.getClientRects().length > 0 && nav.getBoundingClientRect().width <= avail);
     };
     const observer = new ResizeObserver(measure);
-    for (const element of [header, nav, leading, trailing]) observer.observe(element);
+    for (const el of [header, nav, leading, trailing]) observer.observe(el);
     measure();
     return () => observer.disconnect();
   }, []);
@@ -86,195 +54,111 @@ function PrimaryNavigation({ sidebarVisible = false, inProgressCount = 0, return
         { to: "/works", label: t("nav.works") },
         { to: "/subjects", label: t("nav.subjects") },
       ].map((item) => (
-        <NavLink key={item.to} to={item.to} state={state} tabIndex={visible ? 0 : -1}
-          className="topbar-nav-link">
+        <NavLink key={item.to} to={item.to} state={state} tabIndex={visible ? 0 : -1} className="topbar-nav-link">
           {item.label}
-          {item.to === "/works" && !isWorksPath(location.pathname) ? <QueueDot count={inProgressCount} /> : null}
+          {item.to === "/works" && !location.pathname.startsWith("/works") && inProgressCount > 0 ? (
+            <span className="topbar-queue-dot tabular-nums">{inProgressCount}</span>
+          ) : null}
         </NavLink>
       ))}
     </nav>
   );
 }
 
-export function AppTopBar({
-  inProgressCount,
-  onSlotChange,
-  onMenuSlotChange,
-}: {
-  inProgressCount: number;
-  onSlotChange: (element: HTMLDivElement | null) => void;
-  onMenuSlotChange: (element: HTMLDivElement | null) => void;
+function TopBarOverflowMenu({ mode, navState, anchorClassName, onMenuSlotChange }: {
+  mode: "menu" | "dialog"; navState: unknown; anchorClassName?: string; onMenuSlotChange?: (el: HTMLDivElement | null) => void;
+}) {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const theme = useAppSettingsStore((s) => s.theme);
+  const setSettings = useAppSettingsStore((s) => s.setSettings);
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement | null>(null);
+  const isDark = isDarkTheme(theme);
+
+  useEffect(() => {
+    if (!open) return;
+    if (mode === "dialog") ref.current?.querySelector<HTMLElement>(".menu-popover button")?.focus();
+    const onPointer = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (mode === "dialog") e.preventDefault();
+      setOpen(false);
+      if (mode === "dialog") ref.current?.querySelector<HTMLButtonElement>(":scope > button")?.focus();
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("pointerdown", onPointer); document.removeEventListener("keydown", onKey); };
+  }, [open, mode]);
+
+  const itemRole = mode === "menu" ? "menuitem" : undefined;
+  return (
+    <div className={`dropdown-anchor ${anchorClassName ?? ""}`.trim()} ref={ref}>
+      <button type="button" className="topbar-icon-btn" aria-label={t("create.header.more")} aria-haspopup={mode} aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}>
+        <DotsThree size={20} weight="regular" />
+      </button>
+      {open ? (
+        <div
+          className="menu-popover"
+          role={mode}
+          aria-label={mode === "dialog" ? t("create.header.more") : undefined}
+          onClick={mode === "menu" ? (e) => {
+            if (e.target instanceof Element && e.target.closest(".app-topbar-menu-action button")) setOpen(false);
+          } : undefined}
+        >
+          {onMenuSlotChange ? <><div className="app-topbar-menu-actions" ref={onMenuSlotChange} /><div className="menu-divider app-topbar-action-divider" /></> : null}
+          <button type="button" role={itemRole} className="menu-item" onClick={() => { setOpen(false); navigate("/settings", { state: navState }); }}>
+            <span className="menu-item-label">{t("nav.settings")}</span>
+          </button>
+          {mode === "dialog" ? (
+            <details className="conversation-help">
+              <summary>{t("create.sessions.helpTitle")}</summary>
+              <p>{t("create.sessions.helpBody")}</p>
+            </details>
+          ) : null}
+          <div className="menu-divider" />
+          <button type="button" role={itemRole} className="menu-item"
+            onClick={() => { setSettings({ theme: isDark ? "light" : "dark" }); setOpen(false); }}>
+            <span className="menu-item-label">{isDark ? t("create.header.lightMode") : t("create.header.darkMode")}</span>
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function AppTopBar({ inProgressCount, onSlotChange, onMenuSlotChange }: {
+  inProgressCount: number; onSlotChange: (el: HTMLDivElement | null) => void; onMenuSlotChange: (el: HTMLDivElement | null) => void;
 }) {
   const { t } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
-  const theme = useAppSettingsStore((state) => state.theme);
-  const setSettings = useAppSettingsStore((state) => state.setSettings);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const returnSessionId =
-    (location.state as { returnSessionId?: string } | null)?.returnSessionId;
-  const isDark =
-    theme === "dark" ||
-    (theme === "system" &&
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches);
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-    const onPointerDown = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [menuOpen]);
-
-  const backToConversation = () => {
-    navigate("/create", {
-      state: returnSessionId ? { returnSessionId } : null,
-    });
-  };
-
-  const go = (path: string) => {
-    setMenuOpen(false);
-    navigate(path, { state: location.state });
-  };
+  const returnSessionId = (location.state as { returnSessionId?: string } | null)?.returnSessionId;
 
   return (
     <header className="topbar">
       <div className="topbar-inner">
         <div className="app-topbar-leading">
-          <button
-            type="button"
-            className="topbar-icon-btn app-topbar-back"
-            aria-label={t("create.header.backToSession")}
-            onClick={backToConversation}
-          >
+          <button type="button" className="topbar-icon-btn app-topbar-back" aria-label={t("create.header.backToSession")}
+            onClick={() => navigate("/create", { state: returnSessionId ? { returnSessionId } : null })}>
             <ArrowLeft size={19} />
           </button>
-          <NavLink to="/create" state={location.state} className="wordmark">
-            SceneWords
-          </NavLink>
+          <NavLink to="/create" state={location.state} className="wordmark">SceneWords</NavLink>
         </div>
         <PrimaryNavigation inProgressCount={inProgressCount} />
         <div className="app-topbar-trailing">
           <div className="topbar-actions" ref={onSlotChange} />
-          <div className="dropdown-anchor app-topbar-more" ref={menuRef}>
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              aria-label={t("create.header.more")}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((open) => !open)}
-            >
-              <DotsThree size={20} weight="regular" />
-            </button>
-            {menuOpen ? (
-              <div
-                className="menu-popover"
-                role="menu"
-                onClick={(event) => {
-                  if (
-                    event.target instanceof Element &&
-                    event.target.closest(".app-topbar-menu-action button")
-                  ) {
-                    setMenuOpen(false);
-                  }
-                }}
-              >
-                <div className="app-topbar-menu-actions" ref={onMenuSlotChange} />
-                <div className="menu-divider app-topbar-action-divider" />
-                <button type="button" role="menuitem" className="menu-item" onClick={() => go("/settings")}>
-                  <span className="menu-item-label">{t("nav.settings")}</span>
-                </button>
-                <div className="menu-divider" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="menu-item"
-                  onClick={() => {
-                    setSettings({ theme: isDark ? "light" : "dark" });
-                    setMenuOpen(false);
-                  }}
-                >
-                  <span className="menu-item-label">
-                    {isDark ? t("create.header.lightMode") : t("create.header.darkMode")}
-                  </span>
-                </button>
-              </div>
-            ) : null}
-          </div>
+          <TopBarOverflowMenu mode="menu" navState={location.state} anchorClassName="app-topbar-more" onMenuSlotChange={onMenuSlotChange} />
         </div>
       </div>
     </header>
   );
 }
 
-export function CreateTopBar({
-  breadcrumb,
-  returnSessionId,
-  sidebarVisible,
-}: {
-  breadcrumb: ReactNode;
-  returnSessionId: string;
-  sidebarVisible: boolean;
+export function CreateTopBar({ breadcrumb, returnSessionId, sidebarVisible }: {
+  breadcrumb: ReactNode; returnSessionId: string; sidebarVisible: boolean;
 }) {
-  const { t } = useI18n();
-  const navigate = useNavigate();
-  const theme = useAppSettingsStore((state) => state.theme);
-  const setSettings = useAppSettingsStore((state) => state.setSettings);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-    menuRef.current?.querySelector<HTMLElement>(".menu-popover button")?.focus();
-    const onPointerDown = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setMenuOpen(false);
-        menuRef.current?.querySelector<HTMLButtonElement>(":scope > button")?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [menuOpen]);
-
-  const isDark =
-    theme === "dark" ||
-    (theme === "system" &&
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches);
-
-  const go = (path: string) => {
-    setMenuOpen(false);
-    navigate(path, { state: returnSessionId ? { returnSessionId } : null });
-  };
-
   return (
     <header className="topbar">
       <div className="topbar-inner topbar-inner-create">
@@ -283,46 +167,9 @@ export function CreateTopBar({
           <NavLink to="/create" className="wordmark create-desktop-brand">SceneWords</NavLink>
         </div>
         <PrimaryNavigation sidebarVisible={sidebarVisible} returnSessionId={returnSessionId} />
-        <NavLink to="/create" className="wordmark wordmark-center create-mobile-brand">
-          SceneWords
-        </NavLink>
+        <NavLink to="/create" className="wordmark wordmark-center create-mobile-brand">SceneWords</NavLink>
         <div className="topbar-actions app-topbar-trailing">
-          <div className="dropdown-anchor" ref={menuRef}>
-            <button
-              type="button"
-              className="topbar-icon-btn"
-              aria-haspopup="dialog"
-              aria-expanded={menuOpen}
-              aria-label={t("create.header.more")}
-              onClick={() => setMenuOpen((open) => !open)}
-            >
-              <DotsThree size={20} weight="regular" />
-            </button>
-            {menuOpen ? (
-              <div className="menu-popover" role="dialog" aria-label={t("create.header.more")}>
-                <button type="button" className="menu-item" onClick={() => go("/settings")}>
-                  <span className="menu-item-label">{t("nav.settings")}</span>
-                </button>
-                <details className="conversation-help">
-                  <summary>{t("create.sessions.helpTitle")}</summary>
-                  <p>{t("create.sessions.helpBody")}</p>
-                </details>
-                <div className="menu-divider" />
-                <button
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    setSettings({ theme: isDark ? "light" : "dark" });
-                    setMenuOpen(false);
-                  }}
-                >
-                  <span className="menu-item-label">
-                    {isDark ? t("create.header.lightMode") : t("create.header.darkMode")}
-                  </span>
-                </button>
-              </div>
-            ) : null}
-          </div>
+          <TopBarOverflowMenu mode="dialog" navState={returnSessionId ? { returnSessionId } : null} />
         </div>
       </div>
     </header>
