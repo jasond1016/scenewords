@@ -4,94 +4,55 @@ import math
 from typing import Any
 
 from app.config import ProviderConfig
-from app.providers.tuzi_image_models import (
-    GPT_IMAGE_25_1K,
-    GPT_IMAGE_25_1K_SIZES,
-    GPT_IMAGE_25_OFFICIAL_MODELS,
-)
-from app.schemas import ProviderModelOperationInfo, ProviderOperationField, ProviderOperationOption
-from app.schemas import VideoGenerationRequest
+from app.providers.tuzi_image_models import GPT_IMAGE_25_1K, GPT_IMAGE_25_1K_SIZES, GPT_IMAGE_25_OFFICIAL_MODELS
+from app.schemas import ProviderModelOperationInfo, ProviderOperationField, ProviderOperationOption, VideoGenerationRequest
 
 
 class CapabilityValidationError(ValueError):
     pass
 
 
-def build_model_operations(
-    provider_config: ProviderConfig, model_name: str
-) -> list[ProviderModelOperationInfo]:
-    operations = _build_model_operations(provider_config, model_name)
-    for operation in operations:
-        operation.fields = [field for field in operation.fields if field.input_type != "password"]
-    return operations
+def build_model_operations(provider_config: ProviderConfig, model_name: str) -> list[ProviderModelOperationInfo]:
+    ptype = provider_config.provider_type
+    duration_options = _model_duration_options(provider_config, model_name)
+    timeout_default = _positive_number(provider_config.extra.get("default_timeout_sec"), 900.0)
+    poll_default = _positive_number(provider_config.extra.get("default_poll_interval_sec"), 5.0)
 
-
-def _build_model_operations(
-    provider_config: ProviderConfig, model_name: str
-) -> list[ProviderModelOperationInfo]:
-    provider_type = provider_config.provider_type
-    model_duration_options = _model_duration_options(provider_config, model_name)
-    timeout_default = _positive_number(
-        provider_config.extra.get("default_timeout_sec"), fallback=900.0
-    )
-    poll_default = _positive_number(
-        provider_config.extra.get("default_poll_interval_sec"), fallback=5.0
-    )
-
-    if provider_type == "tuzi_sora":
-        return _tuzi_sora_operations(
-            timeout_default=timeout_default,
-            poll_default=poll_default,
-            duration_options=model_duration_options,
-        )
-    if provider_type == "tuzi_veo":
-        return _tuzi_veo_operations(
-            timeout_default=timeout_default,
-            poll_default=poll_default,
-            duration_options=model_duration_options,
-        )
-    if provider_type == "tuzi_image":
-        return _tuzi_image_operations(
-            timeout_default=timeout_default,
-            poll_default=poll_default,
-            model_name=model_name,
-        )
-    if provider_type == "vertex_veo":
-        return _vertex_veo_operations(
-            timeout_default=timeout_default,
-            duration_options=model_duration_options,
-        )
-    if provider_type == "openai_compatible":
-        return _openai_operations(
-            timeout_default=timeout_default,
-            duration_options=model_duration_options,
-        )
-    return _generic_operations(
-        timeout_default=timeout_default,
-        duration_options=model_duration_options,
-    )
+    if ptype == "tuzi_sora":
+        return _tuzi_sora_operations(timeout_default, poll_default, duration_options)
+    if ptype == "tuzi_veo":
+        return _tuzi_veo_operations(timeout_default, poll_default, duration_options)
+    if ptype == "tuzi_image":
+        return _tuzi_image_operations(timeout_default, poll_default, model_name)
+    if ptype == "vertex_veo":
+        return _simple_video_operations(timeout_default, duration_options, 4, "1280x720", include_neg_fps=True)
+    if ptype == "openai_compatible":
+        return _simple_video_operations(timeout_default, duration_options, 4, "854x480", include_neg_fps=True, include_seed=True)
+    return _simple_video_operations(timeout_default, duration_options, 4, "1280x720", max_duration=None)
 
 
 def apply_operation_defaults_and_validate(
-    request: VideoGenerationRequest,
-    operations: list[ProviderModelOperationInfo],
+    request: VideoGenerationRequest, operations: list[ProviderModelOperationInfo]
 ) -> str:
     if not operations:
         request.operation = request.operation or "generate"
         return request.operation
 
-    operation_id = request.operation or _default_operation_id(operations)
-    operation = _find_operation(operations, operation_id)
+    operation_id = request.operation or next((op.id for op in operations if op.is_default), operations[0].id)
+    operation = next((op for op in operations if op.id == operation_id), None)
     if not operation:
         raise CapabilityValidationError(f"Unsupported operation: {operation_id}")
 
     request.operation = operation.id
     for field in operation.fields:
-        value = _read_field(request=request, field=field)
+        value = request.provider_options.get(field.key) if field.target == "provider_options" else getattr(request, field.key, None)
         value_was_empty = _is_empty_value(value)
         if value_was_empty and field.default is not None:
-            _write_field(request=request, field=field, value=field.default)
             value = field.default
+            if field.target == "provider_options":
+                request.provider_options[field.key] = value
+            else:
+                setattr(request, field.key, value)
         if field.required and _is_empty_value(value):
             raise CapabilityValidationError(f"Missing required field: {field.key}")
         if field.input_type == "number" and not _is_empty_value(value):
@@ -109,72 +70,26 @@ def apply_operation_defaults_and_validate(
                 steps = (number - (field.min or 0)) / field.step
                 if not math.isfinite(steps) or not math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-9):
                     raise CapabilityValidationError(f"{field.key} must match step {field.step}")
-        if (
-            not value_was_empty
-            and field.input_type == "select"
-            and field.options
-        ):
-            allowed_values = {option.value for option in field.options}
-            if str(value) not in allowed_values and value != field.default:
-                raise CapabilityValidationError(
-                    f"Unsupported value for {field.key}"
-                )
+        if not value_was_empty and field.input_type == "select" and field.options:
+            if str(value) not in {opt.value for opt in field.options} and value != field.default:
+                raise CapabilityValidationError(f"Unsupported value for {field.key}")
     return operation.id
 
 
-def _default_operation_id(operations: list[ProviderModelOperationInfo]) -> str:
-    for operation in operations:
-        if operation.is_default:
-            return operation.id
-    return operations[0].id
-
-
-def _find_operation(
-    operations: list[ProviderModelOperationInfo], operation_id: str
-) -> ProviderModelOperationInfo | None:
-    for operation in operations:
-        if operation.id == operation_id:
-            return operation
-    return None
-
-
-def _read_field(request: VideoGenerationRequest, field: ProviderOperationField) -> Any:
-    if field.target == "provider_options":
-        return request.provider_options.get(field.key)
-    return getattr(request, field.key, None)
-
-
-def _write_field(
-    request: VideoGenerationRequest, field: ProviderOperationField, value: Any
-) -> None:
-    if field.target == "provider_options":
-        request.provider_options[field.key] = value
-        return
-    setattr(request, field.key, value)
-
-
 def _is_empty_value(value: Any) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return not value.strip()
-    if isinstance(value, list):
-        return len(value) == 0
-    return False
+    return value is None or (isinstance(value, str) and not value.strip()) or (isinstance(value, list) and not value)
 
 
 def _positive_number(value: Any, fallback: float) -> float:
     try:
         parsed = float(value)
+        return parsed if parsed > 0 else fallback
     except (TypeError, ValueError):
         return fallback
-    if parsed <= 0:
-        return fallback
-    return parsed
 
 
-def _option(value: str, label: str) -> ProviderOperationOption:
-    return ProviderOperationOption(value=value, label=label)
+def _opts(*items: str | tuple[str, str]) -> list[ProviderOperationOption]:
+    return [ProviderOperationOption(value=it[0], label=it[1]) if isinstance(it, tuple) else ProviderOperationOption(value=it, label=it) for it in items]
 
 
 def _field(
@@ -184,7 +99,7 @@ def _field(
     target: str = "request",
     input_type: str = "text",
     required: bool = False,
-    default: Any | None = None,
+    default: Any = None,
     placeholder: str | None = None,
     help_text: str | None = None,
     min_value: float | None = None,
@@ -193,130 +108,55 @@ def _field(
     options: list[ProviderOperationOption] | None = None,
 ) -> ProviderOperationField:
     return ProviderOperationField(
-        key=key,
-        label=label,
-        target=target,  # type: ignore[arg-type]
-        input_type=input_type,  # type: ignore[arg-type]
-        required=required,
-        default=default,
-        placeholder=placeholder,
-        help_text=help_text,
-        min=min_value,
-        max=max_value,
-        step=step,
-        options=options or [],
+        key=key, label=label, target=target, input_type=input_type, required=required, default=default,  # type: ignore[arg-type]
+        placeholder=placeholder, help_text=help_text, min=min_value, max=max_value, step=step, options=options or [],
     )
 
 
-def _resolution_field(default_value: str = "1280x720") -> ProviderOperationField:
-    return _field(
-        "resolution",
-        "分辨率",
-        input_type="select",
-        required=True,
-        default=default_value,
-        options=[
-            _option("1280x720", "1280x720 (横屏)"),
-            _option("720x1280", "720x1280 (竖屏)"),
-        ],
-    )
+def _po(key: str, label: str, input_type: str = "text", **kw: Any) -> ProviderOperationField:
+    return _field(key, label, target="provider_options", input_type=input_type, **kw)
 
 
-def _tuzi_veo_resolution_field(default_value: str = "1280x720") -> ProviderOperationField:
-    return _field(
-        "resolution",
-        "分辨率",
-        input_type="select",
-        required=True,
-        default=default_value,
-        help_text="4K 输出由所选模型决定；提交给 Tuzi 的 size 仅使用 1280x720 或 720x1280。",
-        options=[
-            _option("1280x720", "横屏"),
-            _option("720x1280", "竖屏"),
-        ],
-    )
+def _prompt_field(label: str = "提示词", placeholder: str | None = None) -> ProviderOperationField:
+    return _field("prompt", label, input_type="textarea", required=True, placeholder=placeholder)
 
 
-def _orientation_mode_field(default_value: str = "auto") -> ProviderOperationField:
-    return _field(
-        "orientation_mode",
-        "视频方向",
-        target="provider_options",
-        input_type="select",
-        required=True,
-        default=default_value,
-        help_text="自动时优先按首张参考图推断横向/纵向",
-        options=[
-            _option("auto", "自动"),
-            _option("landscape", "横向"),
-            _option("portrait", "纵向"),
-        ],
-    )
+def _timeout_field(default: float, *, key: str = "timeout_sec", label: str = "超时(s)", min_value: float = 30) -> ProviderOperationField:
+    return _po(key, label, "number", default=default, min_value=min_value, step=1)
 
 
-def _duration_field(
-    *,
-    default_value: int,
-    min_value: float,
-    max_value: float | None = None,
-    step: float = 1,
-    options: list[int] | None = None,
-) -> ProviderOperationField:
-    normalized = _normalize_duration_options(options)
-    resolved_default = default_value
-    if normalized:
-        resolved_default = default_value if default_value in normalized else normalized[0]
-    return _field(
-        "duration_sec",
-        "时长(秒)",
-        input_type="number",
-        required=True,
-        default=resolved_default,
-        min_value=min_value,
-        max_value=max_value,
-        step=step,
-        options=[_option(str(item), f"{item}s") for item in normalized],
-    )
+def _poll_field(default: float) -> ProviderOperationField:
+    return _po("poll_interval_sec", "轮询间隔(s)", "number", default=default, min_value=1, step=1)
 
 
-def _image_ratio_field(default_value: str = "16:9") -> ProviderOperationField:
-    return _field(
-        "resolution",
-        "画面比例",
-        input_type="select",
-        required=True,
-        default=default_value,
-        options=[
-            _option("1:1", "1:1"),
-            _option("2:3", "2:3"),
-            _option("3:2", "3:2"),
-            _option("3:4", "3:4"),
-            _option("4:3", "4:3"),
-            _option("4:5", "4:5"),
-            _option("5:4", "5:4"),
-            _option("9:16", "9:16"),
-            _option("16:9", "16:9"),
-            _option("21:9", "21:9"),
-        ],
-    )
+def _resolution_field(default: str = "1280x720") -> ProviderOperationField:
+    return _field("resolution", "分辨率", input_type="select", required=True, default=default, options=_opts(("1280x720", "1280x720 (横屏)"), ("720x1280", "720x1280 (竖屏)")))
+
+
+def _orientation_mode_field() -> ProviderOperationField:
+    return _po("orientation_mode", "视频方向", "select", required=True, default="auto", help_text="自动时优先按首张参考图推断横向/纵向", options=_opts(("auto", "自动"), ("landscape", "横向"), ("portrait", "纵向")))
+
+
+def _duration_field(default: int, max_value: float | None, options: list[int]) -> ProviderOperationField:
+    resolved = default if not options or default in options else options[0]
+    return _field("duration_sec", "时长(秒)", input_type="number", required=True, default=resolved, min_value=1, max_value=max_value, step=1, options=_opts(*[(str(i), f"{i}s") for i in options]))
 
 
 def _normalize_duration_options(raw: Any) -> list[int]:
     if not isinstance(raw, list):
         return []
-    values: list[int] = []
+    out: set[int] = set()
     for item in raw:
         try:
-            parsed = int(item)
+            if (parsed := int(item)) > 0:
+                out.add(parsed)
         except (TypeError, ValueError):
             continue
-        if parsed > 0:
-            values.append(parsed)
-    return sorted(set(values))
+    return sorted(out)
 
 
 def _model_duration_options(provider_config: ProviderConfig, model_name: str) -> list[int]:
-    model = next((item for item in provider_config.models if item.name == model_name), None)
+    model = next((m for m in provider_config.models if m.name == model_name), None)
     if not model or not model.extra:
         return []
     for key in ("duration_options", "duration_sec_options"):
@@ -325,705 +165,116 @@ def _model_duration_options(provider_config: ProviderConfig, model_name: str) ->
     return []
 
 
-def _tuzi_sora_operations(
-    *, timeout_default: float, poll_default: float, duration_options: list[int]
-) -> list[ProviderModelOperationInfo]:
-    shared_submit = [
-        _field("prompt", "提示词", input_type="textarea", required=True),
-        _duration_field(
-            default_value=10,
-            min_value=1,
-            max_value=20,
-            step=1,
-            options=duration_options,
-        ),
+def _tuzi_sora_operations(timeout_default: float, poll_default: float, duration_options: list[int]) -> list[ProviderModelOperationInfo]:
+    rest_submit = [
+        _duration_field(10, 20, duration_options),
         _resolution_field(),
         _orientation_mode_field(),
-        _field(
-            "input_reference_file_ids",
-            "参考图文件",
-            target="provider_options",
-            input_type="file_list",
-            help_text="支持多张图片，网关会以 multipart 文件形式转发给 Tuzi",
-        ),
-        _field(
-            "watermark",
-            "添加水印",
-            target="provider_options",
-            input_type="boolean",
-            default=False,
-        ),
-        _field(
-            "api_key",
-            "API Key",
-            target="provider_options",
-            input_type="password",
-            help_text="留空则使用服务端环境变量",
-        ),
-        _field(
-            "timeout_sec",
-            "超时(s)",
-            target="provider_options",
-            input_type="number",
-            default=timeout_default,
-            min_value=30,
-            step=1,
-        ),
-        _field(
-            "poll_interval_sec",
-            "轮询间隔(s)",
-            target="provider_options",
-            input_type="number",
-            default=poll_default,
-            min_value=1,
-            step=1,
-        ),
+        _po("input_reference_file_ids", "参考图文件", "file_list", help_text="支持多张图片，网关会以 multipart 文件形式转发给 Tuzi"),
+        _po("watermark", "添加水印", "boolean", default=False),
+        _timeout_field(timeout_default),
+        _poll_field(poll_default),
     ]
     return [
-        ProviderModelOperationInfo(
-            id="generate",
-            display_name="文生/图生视频",
-            description="调用 Tuzi Sora 异步生成视频",
-            is_default=True,
-            fields=[
-                *shared_submit,
-                _field(
-                    "character_create",
-                    "自动创建角色",
-                    target="provider_options",
-                    input_type="boolean",
-                    default=False,
-                ),
-            ],
-        ),
-        ProviderModelOperationInfo(
-            id="storyboard",
-            display_name="故事板生成",
-            description="使用镜头分段提示词，自动创建角色信息",
-            fields=[
-                _field(
-                    "prompt",
-                    "故事板提示词",
-                    input_type="textarea",
-                    required=True,
-                    placeholder="例：Scene 1: ...\\nScene 2: ...",
-                ),
-                *[field for field in shared_submit if field.key != "prompt"],
-                _field(
-                    "character_create",
-                    "自动创建角色",
-                    target="provider_options",
-                    input_type="boolean",
-                    default=True,
-                ),
-            ],
-        ),
-        ProviderModelOperationInfo(
-            id="remix",
-            display_name="视频 Remix",
-            description="基于已存在视频 ID 生成新版本",
-            fields=[
-                _field("prompt", "Remix 提示词", input_type="textarea", required=True),
-                _field(
-                    "source_video_id",
-                    "源视频 ID",
-                    target="provider_options",
-                    required=True,
-                    placeholder="输入要 remix 的视频 ID",
-                ),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                    help_text="留空则使用服务端环境变量",
-                ),
-                _field(
-                    "timeout_sec",
-                    "超时(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=timeout_default,
-                    min_value=30,
-                    step=1,
-                ),
-                _field(
-                    "poll_interval_sec",
-                    "轮询间隔(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=poll_default,
-                    min_value=1,
-                    step=1,
-                ),
-            ],
-        ),
-        ProviderModelOperationInfo(
-            id="create_character",
-            display_name="创建角色",
-            description="从已有视频任务提取角色（无视频输出）",
-            fields=[
-                _field(
-                    "character_model",
-                    "角色模型",
-                    target="provider_options",
-                    input_type="select",
-                    default="sora-2-character",
-                    options=[
-                        _option("sora-2-character", "Sora 2 Character"),
-                        _option("sora-2-pro-character", "Sora 2 Pro Character"),
-                    ],
-                ),
-                _field(
-                    "character_from_task",
-                    "来源任务 ID",
-                    target="provider_options",
-                    required=True,
-                    placeholder="输入已有视频任务 ID",
-                ),
-                _field(
-                    "character_timestamps",
-                    "角色时间点",
-                    target="provider_options",
-                    placeholder="例如 0,3（可选）",
-                ),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                    help_text="留空则使用服务端环境变量",
-                ),
-            ],
-        ),
+        ProviderModelOperationInfo(id="generate", display_name="文生/图生视频", description="调用 Tuzi Sora 异步生成视频", is_default=True,
+                                   fields=[_prompt_field(), *rest_submit, _po("character_create", "自动创建角色", "boolean", default=False)]),
+        ProviderModelOperationInfo(id="storyboard", display_name="故事板生成", description="使用镜头分段提示词，自动创建角色信息",
+                                   fields=[_prompt_field("故事板提示词", "例：Scene 1: ...\\nScene 2: ..."), *rest_submit, _po("character_create", "自动创建角色", "boolean", default=True)]),
+        ProviderModelOperationInfo(id="remix", display_name="视频 Remix", description="基于已存在视频 ID 生成新版本",
+                                   fields=[_prompt_field("Remix 提示词"), _po("source_video_id", "源视频 ID", required=True, placeholder="输入要 remix 的视频 ID"), _timeout_field(timeout_default), _poll_field(poll_default)]),
+        ProviderModelOperationInfo(id="create_character", display_name="创建角色", description="从已有视频任务提取角色（无视频输出）",
+                                   fields=[_po("character_model", "角色模型", "select", default="sora-2-character", options=_opts(("sora-2-character", "Sora 2 Character"), ("sora-2-pro-character", "Sora 2 Pro Character"))),
+                                           _po("character_from_task", "来源任务 ID", required=True, placeholder="输入已有视频任务 ID"),
+                                           _po("character_timestamps", "角色时间点", placeholder="例如 0,3（可选）")]),
     ]
 
 
-def _tuzi_veo_operations(
-    *, timeout_default: float, poll_default: float, duration_options: list[int]
-) -> list[ProviderModelOperationInfo]:
+def _tuzi_veo_operations(timeout_default: float, poll_default: float, duration_options: list[int]) -> list[ProviderModelOperationInfo]:
     return [
         ProviderModelOperationInfo(
-            id="generate",
-            display_name="生成视频",
-            description="调用 Tuzi Veo 异步生成",
-            is_default=True,
+            id="generate", display_name="生成视频", description="调用 Tuzi Veo 异步生成", is_default=True,
             fields=[
-                _field("prompt", "提示词", input_type="textarea", required=True),
-                _duration_field(
-                    default_value=8,
-                    min_value=1,
-                    max_value=20,
-                    step=1,
-                    options=duration_options,
-                ),
-                _tuzi_veo_resolution_field(),
+                _prompt_field(),
+                _duration_field(8, 20, duration_options),
+                _field("resolution", "分辨率", input_type="select", required=True, default="1280x720",
+                       help_text="4K 输出由所选模型决定；提交给 Tuzi 的 size 仅使用 1280x720 或 720x1280。", options=_opts(("1280x720", "横屏"), ("720x1280", "竖屏"))),
                 _orientation_mode_field(),
-                _field(
-                    "start_frame_file_id",
-                    "首帧图片",
-                    target="provider_options",
-                    input_type="file",
-                    help_text="可选。用于首尾帧模式中的起始帧",
-                ),
-                _field(
-                    "end_frame_file_id",
-                    "尾帧图片",
-                    target="provider_options",
-                    input_type="file",
-                    help_text="可选。仅在已提供首帧时生效",
-                ),
-                _field(
-                    "input_reference_file_ids",
-                    "参考图文件",
-                    target="provider_options",
-                    input_type="file_list",
-                    help_text="支持多张图片，网关会以 multipart 文件形式转发给 Tuzi",
-                ),
-                _field(
-                    "watermark",
-                    "添加水印",
-                    target="provider_options",
-                    input_type="boolean",
-                    default=False,
-                ),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                    help_text="留空则使用服务端环境变量",
-                ),
-                _field(
-                    "timeout_sec",
-                    "超时(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=timeout_default,
-                    min_value=30,
-                    step=1,
-                ),
-                _field(
-                    "poll_interval_sec",
-                    "轮询间隔(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=poll_default,
-                    min_value=1,
-                    step=1,
-                ),
+                _po("start_frame_file_id", "首帧图片", "file", help_text="可选。用于首尾帧模式中的起始帧"),
+                _po("end_frame_file_id", "尾帧图片", "file", help_text="可选。仅在已提供首帧时生效"),
+                _po("input_reference_file_ids", "参考图文件", "file_list", help_text="支持多张图片，网关会以 multipart 文件形式转发给 Tuzi"),
+                _po("watermark", "添加水印", "boolean", default=False),
+                _timeout_field(timeout_default),
+                _poll_field(poll_default),
             ],
         )
     ]
 
 
-def _tuzi_image_operations(
-    *,
-    timeout_default: float,
-    poll_default: float,
-    model_name: str,
-) -> list[ProviderModelOperationInfo]:
-    is_official_gpt_image_25 = model_name.lower() in GPT_IMAGE_25_OFFICIAL_MODELS
+def _tuzi_image_operations(timeout_default: float, poll_default: float, model_name: str) -> list[ProviderModelOperationInfo]:
+    lower_name = model_name.lower()
+    is_official = lower_name in GPT_IMAGE_25_OFFICIAL_MODELS
+    if is_official:
+        ratio_field = _field("resolution", "输出尺寸", input_type="select", required=True, default="auto",
+                             help_text="官方支持 auto 或满足约束的自定义尺寸；这里列出官方文档中的常用尺寸。",
+                             options=_opts(("auto", "自动"), ("1024x1024", "1024x1024（方形）"), ("1536x1024", "1536x1024（横向）"),
+                                           ("1024x1536", "1024x1536（纵向）"), ("2048x2048", "2048x2048（2K 方形）"),
+                                           ("2048x1152", "2048x1152（2K 横向）"), ("3840x2160", "3840x2160（4K 横向，实验性）"),
+                                           ("2160x3840", "2160x3840（4K 纵向，实验性）")))
+    elif lower_name == GPT_IMAGE_25_1K:
+        ratio_field = _field("resolution", "画面比例", input_type="select", required=True, default="16:9",
+                             options=_opts(*[(r, f"{r} ({s})") for r, s in GPT_IMAGE_25_1K_SIZES.items()]))
+    else:
+        ratio_field = _field("resolution", "画面比例", input_type="select", required=True, default="16:9",
+                             options=_opts("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"))
 
-    def ratio_field() -> ProviderOperationField:
-        if is_official_gpt_image_25:
-            return _field(
-                "resolution",
-                "输出尺寸",
-                input_type="select",
-                required=True,
-                default="auto",
-                help_text=(
-                    "官方支持 auto 或满足约束的自定义尺寸；这里列出官方文档中的常用尺寸。"
-                ),
-                options=[
-                    _option("auto", "自动"),
-                    _option("1024x1024", "1024x1024（方形）"),
-                    _option("1536x1024", "1536x1024（横向）"),
-                    _option("1024x1536", "1024x1536（纵向）"),
-                    _option("2048x2048", "2048x2048（2K 方形）"),
-                    _option("2048x1152", "2048x1152（2K 横向）"),
-                    _option("3840x2160", "3840x2160（4K 横向，实验性）"),
-                    _option("2160x3840", "2160x3840（4K 纵向，实验性）"),
-                ],
-            )
-        field = _image_ratio_field()
-        if model_name.lower() == GPT_IMAGE_25_1K:
-            field.options = [
-                _option(ratio, f"{ratio} ({size})")
-                for ratio, size in GPT_IMAGE_25_1K_SIZES.items()
-            ]
-        return field
+    if lower_name.endswith("-async"):
+        return [ProviderModelOperationInfo(
+            id="generate", display_name="生成图片", description="调用 Tuzi /v1/videos 异步生成图片任务", is_default=True,
+            fields=[_prompt_field(), ratio_field,
+                    _po("input_reference_file_ids", "参考图文件", "file_list", help_text="可选。支持多张参考图。"),
+                    _po("input_references", "参考图 URL", "string_list", help_text="可选。每行一个 URL。"),
+                    _timeout_field(timeout_default, label="总超时(s)"), _poll_field(poll_default)],
+        )]
 
-    if _is_tuzi_image_async_model(model_name):
-        return [
-            ProviderModelOperationInfo(
-                id="generate",
-                display_name="生成图片",
-                description="调用 Tuzi /v1/videos 异步生成图片任务",
-                is_default=True,
-                fields=[
-                    _field("prompt", "提示词", input_type="textarea", required=True),
-                    ratio_field(),
-                    _field(
-                        "input_reference_file_ids",
-                        "参考图文件",
-                        target="provider_options",
-                        input_type="file_list",
-                        help_text="可选。支持多张参考图。",
-                    ),
-                    _field(
-                        "input_references",
-                        "参考图 URL",
-                        target="provider_options",
-                        input_type="string_list",
-                        help_text="可选。每行一个 URL。",
-                    ),
-                    _field(
-                        "api_key",
-                        "API Key",
-                        target="provider_options",
-                        input_type="password",
-                        help_text="留空则使用服务端环境变量",
-                    ),
-                    _field(
-                        "timeout_sec",
-                        "总超时(s)",
-                        target="provider_options",
-                        input_type="number",
-                        default=timeout_default,
-                        min_value=30,
-                        step=1,
-                    ),
-                    _field(
-                        "poll_interval_sec",
-                        "轮询间隔(s)",
-                        target="provider_options",
-                        input_type="number",
-                        default=poll_default,
-                        min_value=1,
-                        step=1,
-                    ),
-                ],
-            ),
+    submit_timeout = _timeout_field(timeout_default, key="submit_timeout_sec", label="提交超时(s)", min_value=10)
+    mask_field = _po("mask_file_id", "遮罩图", "file", help_text="可选。透明区域会被重绘")
+    if is_official:
+        shared = lambda: [
+            _po("quality", "生成质量", "select", required=True, default="auto", options=_opts(("auto", "自动"), ("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "超高"), ("max", "最高"))),
+            _po("background", "背景", "select", required=True, default="auto", options=_opts(("auto", "自动"), ("opaque", "不透明"), ("transparent", "透明")), help_text="透明背景仅支持 PNG 或 WebP。"),
+            _po("output_format", "输出格式", "select", required=True, default="png", options=_opts(("png", "PNG"), ("jpeg", "JPEG"), ("webp", "WebP"))),
+            _po("output_compression", "输出压缩率", "number", min_value=0, max_value=100, step=1, help_text="仅 JPEG 或 WebP 使用；0–100，默认 100。"),
+            _po("moderation", "内容审核", "select", required=True, default="auto", options=_opts(("auto", "标准"), ("low", "较宽松"))),
+            _po("n", "生成张数", "number", required=True, default=1, min_value=1, max_value=10, step=1),
+            _po("user", "终端用户标识", help_text="可选，用于服务商的滥用监测。"),
         ]
-    operations = [
-        ProviderModelOperationInfo(
-            id="generate",
-            display_name="生成图片",
-            description="调用 Tuzi image/generations 同步生图",
-            is_default=True,
-                fields=[
-                    _field("prompt", "提示词", input_type="textarea", required=True),
-                    ratio_field(),
-                    _field(
-                        "image_file_ids",
-                        "参考图文件",
-                        target="provider_options",
-                        input_type="file_list",
-                        help_text="可选。上传的图片会作为生成参考图。",
-                    ),
-                    _field(
-                        "image",
-                        "参考图 URL / Base64",
-                        target="provider_options",
-                    input_type="string_list",
-                    help_text="可选。支持 URL 或 base64，支持多条。",
-                ),
-                _field(
-                    "response_format",
-                    "返回格式",
-                    target="provider_options",
-                    input_type="select",
-                    default="url",
-                    options=[
-                        _option("url", "URL"),
-                        _option("b64_json", "Base64"),
-                    ],
-                ),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                    help_text="留空则使用服务端环境变量",
-                ),
-                _field(
-                    "submit_timeout_sec",
-                    "提交超时(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=timeout_default,
-                    min_value=10,
-                    step=1,
-                ),
-            ],
-        ),
-        ProviderModelOperationInfo(
-            id="edit",
-            display_name="编辑图片",
-            description="调用 Tuzi image/edits 同步编辑",
-            fields=[
-                _field("prompt", "提示词", input_type="textarea", required=True),
-                ratio_field(),
-                _field(
-                    "image_file_ids",
-                    "编辑图片",
-                    target="provider_options",
-                    input_type="file_list",
-                    required=True,
-                    help_text="可上传一张或多张待编辑图片",
-                ),
-                _field(
-                    "mask_file_id",
-                    "遮罩图",
-                    target="provider_options",
-                    input_type="file",
-                    help_text="可选。透明区域会被重绘",
-                ),
-                _field(
-                    "response_format",
-                    "返回格式",
-                    target="provider_options",
-                    input_type="select",
-                    default="url",
-                    options=[
-                        _option("url", "URL"),
-                        _option("b64_json", "Base64"),
-                    ],
-                ),
-                _field(
-                    "user",
-                    "终端用户标识",
-                    target="provider_options",
-                ),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                    help_text="留空则使用服务端环境变量",
-                ),
-                _field(
-                    "submit_timeout_sec",
-                    "提交超时(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=timeout_default,
-                    min_value=10,
-                    step=1,
-                ),
-            ],
-        ),
-    ]
-    if is_official_gpt_image_25:
-        shared_fields = [
-            _field(
-                "quality",
-                "生成质量",
-                target="provider_options",
-                input_type="select",
-                required=True,
-                default="auto",
-                options=[
-                    _option(value, label)
-                    for value, label in (
-                        ("auto", "自动"),
-                        ("low", "低"),
-                        ("medium", "中"),
-                        ("high", "高"),
-                        ("xhigh", "超高"),
-                        ("max", "最高"),
-                    )
-                ],
-            ),
-            _field(
-                "background",
-                "背景",
-                target="provider_options",
-                input_type="select",
-                required=True,
-                default="auto",
-                options=[
-                    _option("auto", "自动"),
-                    _option("opaque", "不透明"),
-                    _option("transparent", "透明"),
-                ],
-                help_text="透明背景仅支持 PNG 或 WebP。",
-            ),
-            _field(
-                "output_format",
-                "输出格式",
-                target="provider_options",
-                input_type="select",
-                required=True,
-                default="png",
-                options=[
-                    _option("png", "PNG"),
-                    _option("jpeg", "JPEG"),
-                    _option("webp", "WebP"),
-                ],
-            ),
-            _field(
-                "output_compression",
-                "输出压缩率",
-                target="provider_options",
-                input_type="number",
-                min_value=0,
-                max_value=100,
-                step=1,
-                help_text="仅 JPEG 或 WebP 使用；0–100，默认 100。",
-            ),
-            _field(
-                "moderation",
-                "内容审核",
-                target="provider_options",
-                input_type="select",
-                required=True,
-                default="auto",
-                options=[_option("auto", "标准"), _option("low", "较宽松")],
-            ),
-            _field(
-                "n",
-                "生成张数",
-                target="provider_options",
-                input_type="number",
-                required=True,
-                default=1,
-                min_value=1,
-                max_value=10,
-                step=1,
-            ),
-            _field(
-                "user",
-                "终端用户标识",
-                target="provider_options",
-                help_text="可选，用于服务商的滥用监测。",
-            ),
-        ]
-        for operation in operations:
-            operation.fields = [
-                field
-                for field in operation.fields
-                if field.key not in {"response_format", "image", "image_file_ids", "user"}
-                or operation.id == "edit" and field.key == "image_file_ids"
-            ]
-            insert_at = 2 if operation.id == "generate" else 3
-            operation.fields[insert_at:insert_at] = [field.model_copy(deep=True) for field in shared_fields]
-        edit = operations[1]
-        edit.fields.insert(
-            3,
-            _field(
-                "input_fidelity",
-                "输入保真度",
-                target="provider_options",
-                input_type="select",
-                options=[_option("", "服务商默认"), _option("low", "低"), _option("high", "高")],
-            ),
-        )
-        operations[0].fields.append(_field(
-            "image_file_ids", "参考图文件", target="provider_options", input_type="file_list",
-        ))
-        return operations
-    return operations
+        gen_fields = [_prompt_field(), ratio_field, *shared(), submit_timeout, _po("image_file_ids", "参考图文件", "file_list")]
+        edit_fields = [_prompt_field(), ratio_field, _po("image_file_ids", "编辑图片", "file_list", required=True, help_text="可上传一张或多张待编辑图片"),
+                       _po("input_fidelity", "输入保真度", "select", options=_opts(("", "服务商默认"), ("low", "低"), ("high", "高"))), *shared(), mask_field, submit_timeout]
+    else:
+        resp_fmt = lambda: _po("response_format", "返回格式", "select", default="url", options=_opts(("url", "URL"), ("b64_json", "Base64")))
+        gen_fields = [_prompt_field(), ratio_field, _po("image_file_ids", "参考图文件", "file_list", help_text="可选。上传的图片会作为生成参考图。"),
+                      _po("image", "参考图 URL / Base64", "string_list", help_text="可选。支持 URL 或 base64，支持多条。"), resp_fmt(), submit_timeout]
+        edit_fields = [_prompt_field(), ratio_field, _po("image_file_ids", "编辑图片", "file_list", required=True, help_text="可上传一张或多张待编辑图片"),
+                       mask_field, resp_fmt(), _po("user", "终端用户标识"), submit_timeout]
 
-
-
-def _is_tuzi_image_async_model(model_name: str) -> bool:
-    return model_name.lower().endswith("-async")
-
-
-def _vertex_veo_operations(
-    *, timeout_default: float, duration_options: list[int]
-) -> list[ProviderModelOperationInfo]:
     return [
-        ProviderModelOperationInfo(
-            id="generate",
-            display_name="生成视频",
-            is_default=True,
-            fields=[
-                _field("prompt", "提示词", input_type="textarea", required=True),
-                _field("negative_prompt", "负向提示词", input_type="textarea"),
-                _duration_field(
-                    default_value=4,
-                    min_value=1,
-                    max_value=20,
-                    step=1,
-                    options=duration_options,
-                ),
-                _resolution_field(),
-                _field(
-                    "fps",
-                    "FPS",
-                    input_type="number",
-                    required=True,
-                    default=24,
-                    min_value=1,
-                    max_value=120,
-                    step=1,
-                ),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                ),
-                _field(
-                    "timeout_sec",
-                    "超时(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=timeout_default,
-                    min_value=30,
-                    step=1,
-                ),
-            ],
-        )
+        ProviderModelOperationInfo(id="generate", display_name="生成图片", description="调用 Tuzi image/generations 同步生图", is_default=True, fields=gen_fields),
+        ProviderModelOperationInfo(id="edit", display_name="编辑图片", description="调用 Tuzi image/edits 同步编辑", fields=edit_fields),
     ]
 
 
-def _openai_operations(
-    *, timeout_default: float, duration_options: list[int]
+def _simple_video_operations(
+    timeout_default: float, duration_options: list[int], default_duration: int, default_resolution: str,
+    *, max_duration: float | None = 20, include_neg_fps: bool = False, include_seed: bool = False,
 ) -> list[ProviderModelOperationInfo]:
-    return [
-        ProviderModelOperationInfo(
-            id="generate",
-            display_name="生成视频",
-            is_default=True,
-            fields=[
-                _field("prompt", "提示词", input_type="textarea", required=True),
-                _field("negative_prompt", "负向提示词", input_type="textarea"),
-                _duration_field(
-                    default_value=4,
-                    min_value=1,
-                    max_value=20,
-                    step=1,
-                    options=duration_options,
-                ),
-                _resolution_field(default_value="854x480"),
-                _field(
-                    "fps",
-                    "FPS",
-                    input_type="number",
-                    required=True,
-                    default=24,
-                    min_value=1,
-                    max_value=120,
-                    step=1,
-                ),
-                _field("seed", "随机种子", input_type="number", step=1),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                ),
-                _field(
-                    "timeout_sec",
-                    "超时(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=timeout_default,
-                    min_value=30,
-                    step=1,
-                ),
-            ],
-        )
-    ]
-
-
-def _generic_operations(
-    *, timeout_default: float, duration_options: list[int]
-) -> list[ProviderModelOperationInfo]:
-    return [
-        ProviderModelOperationInfo(
-            id="generate",
-            display_name="生成视频",
-            is_default=True,
-            fields=[
-                _field("prompt", "提示词", input_type="textarea", required=True),
-                _duration_field(
-                    default_value=4,
-                    min_value=1,
-                    step=1,
-                    options=duration_options,
-                ),
-                _resolution_field(default_value="1280x720"),
-                _field(
-                    "api_key",
-                    "API Key",
-                    target="provider_options",
-                    input_type="password",
-                ),
-                _field(
-                    "timeout_sec",
-                    "超时(s)",
-                    target="provider_options",
-                    input_type="number",
-                    default=timeout_default,
-                    min_value=30,
-                    step=1,
-                ),
-            ],
-        )
-    ]
+    fields: list[ProviderOperationField] = [_prompt_field()]
+    if include_neg_fps:
+        fields.append(_field("negative_prompt", "负向提示词", input_type="textarea"))
+    fields.extend([_duration_field(default_duration, max_duration, duration_options), _resolution_field(default_resolution)])
+    if include_neg_fps:
+        fields.append(_field("fps", "FPS", input_type="number", required=True, default=24, min_value=1, max_value=120, step=1))
+    if include_seed:
+        fields.append(_field("seed", "随机种子", input_type="number", step=1))
+    fields.append(_timeout_field(timeout_default))
+    return [ProviderModelOperationInfo(id="generate", display_name="生成视频", is_default=True, fields=fields)]

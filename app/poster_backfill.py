@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import app.worker as worker_module
-
 from app.config import AppConfig, load_app_config
 from app.db import TaskStore
 
@@ -20,122 +19,63 @@ class PosterBackfillStats:
     failed: int = 0
 
 
-async def backfill_local_video_posters(
-    *,
-    store: TaskStore,
-    output_dir: Path,
-) -> PosterBackfillStats:
+async def backfill_local_video_posters(*, store: TaskStore, output_dir: Path) -> PosterBackfillStats:
     stats = PosterBackfillStats()
     for task in store.list_succeeded_tasks(asset_type="video"):
         stats.scanned += 1
-        task_id = str(task["task_id"])
-        result = task.get("result")
+        task_id, result = str(task["task_id"]), task.get("result")
         if not isinstance(result, dict):
             stats.skipped_missing_video += 1
             continue
-
-        if _has_existing_local_poster(task_id=task_id, result=result, output_dir=output_dir):
+        if _existing_file(_resolve_task_asset_path(task_id, result.get("local_poster_url"), output_dir)):
             stats.skipped_existing += 1
             continue
-
-        video_path = _resolve_local_video_path(task_id=task_id, result=result, output_dir=output_dir)
+        video_path = _resolve_local_video_path(task_id, result, output_dir)
         if video_path is None:
             stats.skipped_missing_video += 1
             continue
-
         poster_path = await worker_module._create_local_video_poster(video_path)
         if poster_path is None:
             stats.failed += 1
             continue
-
-        updated_result = dict(result)
-        updated_result["local_poster_url"] = f"/v1/assets/{task_id}/{poster_path.name}"
-        store.update_result_payload(task_id, updated_result)
+        store.update_result_payload(task_id, {**result, "local_poster_url": f"/v1/assets/{task_id}/{poster_path.name}"})
         stats.updated += 1
     return stats
 
 
 async def run_backfill(app_config: AppConfig | None = None) -> PosterBackfillStats:
-    resolved_config = app_config or load_app_config()
-    store = TaskStore(resolved_config.db_path)
-    return await backfill_local_video_posters(
-        store=store,
-        output_dir=resolved_config.output_dir,
-    )
+    cfg = app_config or load_app_config()
+    return await backfill_local_video_posters(store=TaskStore(cfg.db_path), output_dir=cfg.output_dir)
 
 
-def _has_existing_local_poster(
-    *,
-    task_id: str,
-    result: dict[str, Any],
-    output_dir: Path,
-) -> bool:
-    local_poster_url = result.get("local_poster_url")
-    if not isinstance(local_poster_url, str) or not local_poster_url.strip():
-        return False
-    poster_path = _resolve_task_asset_path(
-        task_id=task_id,
-        asset_url=local_poster_url,
-        output_dir=output_dir,
-    )
-    return poster_path is not None and poster_path.exists() and poster_path.is_file()
+def _existing_file(path: Path | None) -> bool:
+    return path is not None and path.is_file()
 
 
-def _resolve_local_video_path(
-    *,
-    task_id: str,
-    result: dict[str, Any],
-    output_dir: Path,
-) -> Path | None:
-    local_video_url = result.get("local_video_url")
-    if isinstance(local_video_url, str) and local_video_url.strip():
-        resolved = _resolve_task_asset_path(
-            task_id=task_id,
-            asset_url=local_video_url,
-            output_dir=output_dir,
-        )
-        if resolved is not None and resolved.exists() and resolved.is_file():
-            return resolved
-
+def _resolve_local_video_path(task_id: str, result: dict[str, Any], output_dir: Path) -> Path | None:
+    resolved = _resolve_task_asset_path(task_id, result.get("local_video_url"), output_dir)
+    if _existing_file(resolved):
+        return resolved
     archive_dir = output_dir / "assets" / task_id
-    if not archive_dir.exists() or not archive_dir.is_dir():
+    if not archive_dir.is_dir():
         return None
-
     for pattern in ("video_*.mp4", "video_*.webm", "video_*.mov", "video_*.mpeg"):
-        matches = sorted(archive_dir.glob(pattern))
-        if matches:
+        if matches := sorted(archive_dir.glob(pattern)):
             return matches[0]
     return None
 
 
-def _resolve_task_asset_path(
-    *,
-    task_id: str,
-    asset_url: str,
-    output_dir: Path,
-) -> Path | None:
+def _resolve_task_asset_path(task_id: str, asset_url: Any, output_dir: Path) -> Path | None:
     prefix = f"/v1/assets/{task_id}/"
-    if not asset_url.startswith(prefix):
+    if not isinstance(asset_url, str) or not asset_url.startswith(prefix):
         return None
-    filename = asset_url[len(prefix) :].strip()
-    if not filename:
-        return None
-    return output_dir / "assets" / task_id / filename
-
-
-def _format_stats(stats: PosterBackfillStats) -> str:
-    return (
-        f"scanned={stats.scanned} "
-        f"updated={stats.updated} "
-        f"skipped_existing={stats.skipped_existing} "
-        f"skipped_missing_video={stats.skipped_missing_video} "
-        f"failed={stats.failed}"
-    )
+    filename = asset_url[len(prefix):].strip()
+    return (output_dir / "assets" / task_id / filename) if filename else None
 
 
 def main() -> int:
     stats = asyncio.run(run_backfill())
-    print(f"Poster backfill complete: {_format_stats(stats)}")
+    print(f"Poster backfill complete: scanned={stats.scanned} updated={stats.updated} skipped_existing={stats.skipped_existing} skipped_missing_video={stats.skipped_missing_video} failed={stats.failed}")
     return 0 if stats.failed == 0 else 1
 
 

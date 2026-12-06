@@ -5,12 +5,25 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+AssetType = Literal["video", "image"]
+SubjectKind = Literal["character", "object", "location"]
+FieldInputType = Literal["text", "textarea", "number", "select", "boolean", "password", "json", "string_list", "file", "file_list"]
+
 
 class ImageContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["latest", "selected", "none"]
     task_id: str | None = None
     image_index: int = Field(default=0, ge=0)
+
+
+class SubjectBindingSnapshot(BaseModel):
+    subject_id: str
+    kind: SubjectKind
+    name: str
+    description: str = ""
+    fixed_traits: list[str] = Field(default_factory=list)
+    reference_file_ids: list[str] = Field(default_factory=list)
 
 
 class VideoGenerationRequest(BaseModel):
@@ -32,22 +45,13 @@ class VideoGenerationRequest(BaseModel):
     fps: int | None = Field(default=None, ge=1, le=120)
     seed: int | None = None
     provider_options: dict[str, Any] = Field(default_factory=dict)
-    subject_bindings: list["SubjectBindingSnapshot"] = Field(default_factory=list)
-
-
-class SubjectBindingSnapshot(BaseModel):
-    subject_id: str
-    kind: Literal["character", "object", "location"]
-    name: str
-    description: str = ""
-    fixed_traits: list[str] = Field(default_factory=list)
-    reference_file_ids: list[str] = Field(default_factory=list)
+    subject_bindings: list[SubjectBindingSnapshot] = Field(default_factory=list)
 
 
 class VideoTaskResponse(BaseModel):
     task_id: str
     status: str
-    asset_type: Literal["video", "image"] = "video"
+    asset_type: AssetType = "video"
     provider: str
     model: str
     scene_id: str | None = None
@@ -84,28 +88,6 @@ class VideoTaskDetail(VideoTaskResponse):
     error: dict[str, Any] | None = None
 
 
-class ProviderModelInfo(BaseModel):
-    name: str
-    display_name: str
-    routing_goal: dict[str, Any] | None = None
-    is_default: bool = False
-    operations: list["ProviderModelOperationInfo"] = Field(default_factory=list)
-
-
-class ProviderInfo(BaseModel):
-    id: str
-    display_name: str
-    type: str
-    models: list[ProviderModelInfo]
-    supports_custom_endpoint: bool
-
-
-class ProviderCatalogResponse(BaseModel):
-    providers: list[ProviderInfo]
-    routing_providers: list[ProviderInfo] = Field(default_factory=list)
-    max_upload_bytes: int | None = None
-
-
 class ProviderOperationOption(BaseModel):
     value: str
     label: str
@@ -115,18 +97,7 @@ class ProviderOperationField(BaseModel):
     key: str
     label: str
     target: Literal["request", "provider_options"] = "request"
-    input_type: Literal[
-        "text",
-        "textarea",
-        "number",
-        "select",
-        "boolean",
-        "password",
-        "json",
-        "string_list",
-        "file",
-        "file_list",
-    ] = "text"
+    input_type: FieldInputType = "text"
     required: bool = False
     default: Any | None = None
     placeholder: str | None = None
@@ -143,6 +114,28 @@ class ProviderModelOperationInfo(BaseModel):
     description: str | None = None
     is_default: bool = False
     fields: list[ProviderOperationField] = Field(default_factory=list)
+
+
+class ProviderModelInfo(BaseModel):
+    name: str
+    display_name: str
+    routing_goal: dict[str, Any] | None = None
+    is_default: bool = False
+    operations: list[ProviderModelOperationInfo] = Field(default_factory=list)
+
+
+class ProviderInfo(BaseModel):
+    id: str
+    display_name: str
+    type: str
+    models: list[ProviderModelInfo]
+    supports_custom_endpoint: bool
+
+
+class ProviderCatalogResponse(BaseModel):
+    providers: list[ProviderInfo]
+    routing_providers: list[ProviderInfo] = Field(default_factory=list)
+    max_upload_bytes: int | None = None
 
 
 class UploadedFileResponse(BaseModel):
@@ -169,7 +162,7 @@ class SubjectReferenceResponse(SubjectReferenceInput):
 
 
 class SubjectAssetInput(BaseModel):
-    kind: Literal["character", "object", "location"]
+    kind: SubjectKind
     name: str = Field(..., min_length=1, max_length=120)
     description: str = Field(default="", max_length=4000)
     fixed_traits: list[str] = Field(default_factory=list)
@@ -179,7 +172,7 @@ class SubjectAssetInput(BaseModel):
 
 class SubjectAssetResponse(BaseModel):
     subject_id: str
-    kind: Literal["character", "object", "location"]
+    kind: SubjectKind
     name: str
     description: str
     fixed_traits: list[str]
@@ -213,7 +206,7 @@ class SceneResponse(BaseModel):
 
 class SceneGenerationResponse(BaseModel):
     generation_id: str
-    asset_type: Literal["video", "image"]
+    asset_type: AssetType
     created_at: datetime
     versions: list[VideoTaskDetail]
 

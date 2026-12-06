@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_PROVIDER_KEYS = {"id", "display_name", "type", "enabled", "base_url", "api_path", "auth_env", "models", "supports_custom_endpoint"}
+
 
 @dataclass(slots=True)
 class ProviderModelConfig:
@@ -47,84 +49,42 @@ class AppConfig:
 
 
 def load_app_config() -> AppConfig:
-    provider_config_path = Path(
-        os.getenv("VIDEO_GATEWAY_CONFIG", "config/providers.json")
-    ).resolve()
-    pricing_config_path = Path(
-        os.getenv("VIDEO_GATEWAY_PRICING_CONFIG", "config/pricing.json")
-    ).resolve()
-    db_path = Path(os.getenv("VIDEO_GATEWAY_DB_PATH", "data/tasks.db")).resolve()
-    output_dir = Path(
-        os.getenv("VIDEO_GATEWAY_OUTPUT_DIR", "data/outputs")
-    ).resolve()
-    upload_dir = Path(os.getenv("VIDEO_GATEWAY_UPLOAD_DIR", "data/uploads")).resolve()
-    bearer_token = os.getenv("VIDEO_GATEWAY_BEARER_TOKEN")
-    allow_endpoint_override = (
-        os.getenv("VIDEO_GATEWAY_ALLOW_ENDPOINT_OVERRIDE", "true").lower() == "true"
-    )
-    max_recent_tasks = int(os.getenv("VIDEO_GATEWAY_MAX_RECENT_TASKS", "50"))
-    max_upload_mb = int(os.getenv("VIDEO_GATEWAY_MAX_UPLOAD_MB", "10"))
-
     return AppConfig(
-        provider_config_path=provider_config_path,
-        pricing_config_path=pricing_config_path,
-        db_path=db_path,
-        output_dir=output_dir,
-        upload_dir=upload_dir,
-        bearer_token=bearer_token,
-        allow_endpoint_override=allow_endpoint_override,
-        max_recent_tasks=max_recent_tasks,
-        max_upload_mb=max_upload_mb,
+        provider_config_path=Path(os.getenv("VIDEO_GATEWAY_CONFIG", "config/providers.json")).resolve(),
+        pricing_config_path=Path(os.getenv("VIDEO_GATEWAY_PRICING_CONFIG", "config/pricing.json")).resolve(),
+        db_path=Path(os.getenv("VIDEO_GATEWAY_DB_PATH", "data/tasks.db")).resolve(),
+        output_dir=Path(os.getenv("VIDEO_GATEWAY_OUTPUT_DIR", "data/outputs")).resolve(),
+        upload_dir=Path(os.getenv("VIDEO_GATEWAY_UPLOAD_DIR", "data/uploads")).resolve(),
+        bearer_token=os.getenv("VIDEO_GATEWAY_BEARER_TOKEN"),
+        allow_endpoint_override=os.getenv("VIDEO_GATEWAY_ALLOW_ENDPOINT_OVERRIDE", "true").lower() == "true",
+        max_recent_tasks=int(os.getenv("VIDEO_GATEWAY_MAX_RECENT_TASKS", "50")),
+        max_upload_mb=int(os.getenv("VIDEO_GATEWAY_MAX_UPLOAD_MB", "10")),
     )
 
 
 def load_provider_configs(path: Path) -> dict[str, ProviderConfig]:
-    with path.open("r", encoding="utf-8") as file:
-        payload = json.load(file)
-
+    payload = json.loads(path.read_text(encoding="utf-8"))
     providers: dict[str, ProviderConfig] = {}
-    for raw_provider in payload.get("providers", []):
+    for raw in payload.get("providers", []):
         models = [
             ProviderModelConfig(
-                name=raw_model["name"],
-                display_name=raw_model.get("display_name", raw_model["name"]),
-                is_default=bool(raw_model.get("default", False)),
-                extra={
-                    key: value
-                    for key, value in raw_model.items()
-                    if key not in {"name", "display_name", "default"}
-                },
+                name=m["name"],
+                display_name=m.get("display_name", m["name"]),
+                is_default=bool(m.get("default", False)),
+                extra={k: v for k, v in m.items() if k not in {"name", "display_name", "default"}},
             )
-            for raw_model in raw_provider.get("models", [])
+            for m in raw.get("models", [])
         ]
-        provider = ProviderConfig(
-            provider_id=raw_provider["id"],
-            display_name=raw_provider.get("display_name", raw_provider["id"]),
-            provider_type=raw_provider["type"],
-            enabled=bool(raw_provider.get("enabled", True)),
-            base_url=raw_provider.get("base_url"),
-            api_path=raw_provider.get("api_path"),
-            auth_env=raw_provider.get("auth_env"),
+        providers[raw["id"]] = ProviderConfig(
+            provider_id=raw["id"],
+            display_name=raw.get("display_name", raw["id"]),
+            provider_type=raw["type"],
+            enabled=bool(raw.get("enabled", True)),
+            base_url=raw.get("base_url"),
+            api_path=raw.get("api_path"),
+            auth_env=raw.get("auth_env"),
             models=models,
-            supports_custom_endpoint=bool(
-                raw_provider.get("supports_custom_endpoint", True)
-            ),
-            extra={
-                key: value
-                for key, value in raw_provider.items()
-                if key
-                not in {
-                    "id",
-                    "display_name",
-                    "type",
-                    "enabled",
-                    "base_url",
-                    "api_path",
-                    "auth_env",
-                    "models",
-                    "supports_custom_endpoint",
-                }
-            },
+            supports_custom_endpoint=bool(raw.get("supports_custom_endpoint", True)),
+            extra={k: v for k, v in raw.items() if k not in _PROVIDER_KEYS},
         )
-        providers[provider.provider_id] = provider
     return providers
