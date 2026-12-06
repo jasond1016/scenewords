@@ -1,10 +1,6 @@
 import type { Slide } from "yet-another-react-lightbox";
 import type { VideoTaskDetail } from "./types";
-import {
-  extractImageOutputs,
-  extractImageUrls,
-  extractVideoUrl,
-} from "./utils";
+import { extractImageOutputs, extractImageUrls, extractVideoUrl } from "./utils";
 
 export type LightboxKind = "image" | "video" | "failed" | "expired";
 
@@ -38,81 +34,67 @@ declare module "yet-another-react-lightbox" {
 }
 
 export type AppLightboxSlide = Slide | FailedSlide | ExpiredSlide;
-export type MediaOrientation = "landscape" | "portrait" | "square";
 
-const LANDSCAPE_FALLBACK_DIMENSIONS = { width: 1600, height: 900 };
-const PORTRAIT_FALLBACK_DIMENSIONS = { width: 900, height: 1600 };
-const RATIO_FALLBACK_MAX_DIMENSION = 1600;
+const LANDSCAPE_FALLBACK = { width: 1600, height: 900 };
+const PORTRAIT_FALLBACK = { width: 900, height: 1600 };
+const VIDEO_POSTER_KEYS = ["local_thumbnail_url", "thumbnail_url", "local_poster_url", "poster_url", "cover_url", "preview_image_url", "first_frame_url"] as const;
+const VIDEO_MIME_TYPES: readonly (readonly [string, string])[] = [
+  [".webm", "video/webm"],
+  [".mov", "video/quicktime"],
+  [".ogv", "video/ogg"],
+  [".ogg", "video/ogg"],
+  [".m3u8", "application/x-mpegURL"],
+];
 
-export function buildLightboxItems(
-  tasks: VideoTaskDetail[],
-  kind: "image" | "video",
-): LightboxMediaItem[] {
+export function gcd(left: number, right: number): number {
+  let a = Math.abs(Math.round(left));
+  let b = Math.abs(Math.round(right));
+  while (b !== 0) [a, b] = [b, a % b];
+  return a || 1;
+}
+
+export function formatAspectRatio(width: number, height: number): string {
+  const divisor = gcd(width, height);
+  return `${Math.round(width / divisor)}:${Math.round(height / divisor)}`;
+}
+
+export function readProviderNumber(source: Record<string, unknown>, key: string): number | null {
+  const value = source[key];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+export function parseDimensionPair(value: string | null): { width: number; height: number; sep: string } | null {
+  const match = value?.trim().toLowerCase().match(/(\d+(?:\.\d+)?)\s*([:x/])\s*(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[3]);
+  return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+    ? { width, height, sep: match[2] }
+    : null;
+}
+
+export function buildLightboxItems(tasks: VideoTaskDetail[], kind: "image" | "video"): LightboxMediaItem[] {
   const items: LightboxMediaItem[] = [];
   for (const task of tasks) {
-    if (kind === "image") {
-      if (task.asset_type !== "image") {
-        continue;
-      }
-      if (task.status === "failed") {
-        items.push({
-          key: `${task.task_id}_failed`,
-          taskId: task.task_id,
-          url: "",
-          kind: "failed",
-        });
-        continue;
-      }
-      const outputs = extractImageOutputs(task);
-      if (!outputs.length) {
-        items.push({
-          key: `${task.task_id}_expired`,
-          taskId: task.task_id,
-          url: "",
-          kind: "expired",
-        });
-        continue;
-      }
-      outputs.forEach(({ url, index }) => {
-        items.push({
-          key: `${task.task_id}_img_${index}`,
-          taskId: task.task_id,
-          url,
-          kind: "image",
-          imageIndex: index,
-        });
-      });
-      continue;
-    }
-
-    if (task.asset_type !== "video") {
-      continue;
-    }
+    if (task.asset_type !== kind) continue;
     if (task.status === "failed") {
-      items.push({
-        key: `${task.task_id}_failed`,
-        taskId: task.task_id,
-        url: "",
-        kind: "failed",
-      });
+      items.push({ key: `${task.task_id}_failed`, taskId: task.task_id, url: "", kind: "failed" });
+      continue;
+    }
+    if (kind === "image") {
+      const outputs = extractImageOutputs(task);
+      if (!outputs.length) items.push({ key: `${task.task_id}_expired`, taskId: task.task_id, url: "", kind: "expired" });
+      else for (const { url, index } of outputs) items.push({ key: `${task.task_id}_img_${index}`, taskId: task.task_id, url, kind: "image", imageIndex: index });
       continue;
     }
     const url = extractVideoUrl(task);
-    if (!url) {
-      items.push({
-        key: `${task.task_id}_expired`,
-        taskId: task.task_id,
-        url: "",
-        kind: "expired",
-      });
-      continue;
-    }
-    items.push({
-      key: `${task.task_id}_video_${url}`,
-      taskId: task.task_id,
-      url,
-      kind: "video",
-    });
+    if (!url) items.push({ key: `${task.task_id}_expired`, taskId: task.task_id, url: "", kind: "expired" });
+    else items.push({ key: `${task.task_id}_video_${url}`, taskId: task.task_id, url, kind: "video" });
   }
   return items;
 }
@@ -123,16 +105,11 @@ export function resolveInitialLightboxState(
   imageItems: LightboxMediaItem[],
   videoItems: LightboxMediaItem[],
 ): { kind: "image" | "video"; index: number } | null {
-  const targetTask = tasks.find((task) => task.task_id === taskId);
-  if (!targetTask) {
-    return null;
-  }
-  if (targetTask.asset_type === "video") {
-    const index = videoItems.findIndex((item) => item.taskId === taskId);
-    return index >= 0 ? { kind: "video", index } : null;
-  }
-  const index = imageItems.findIndex((item) => item.taskId === taskId);
-  return index >= 0 ? { kind: "image", index } : null;
+  const target = tasks.find((task) => task.task_id === taskId);
+  if (!target) return null;
+  const kind = target.asset_type === "video" ? "video" : "image";
+  const index = (kind === "video" ? videoItems : imageItems).findIndex((item) => item.taskId === taskId);
+  return index >= 0 ? { kind, index } : null;
 }
 
 export function mapLightboxItemsToSlides(
@@ -141,245 +118,73 @@ export function mapLightboxItemsToSlides(
 ): AppLightboxSlide[] {
   return items.map((item) => {
     const task = taskById.get(item.taskId);
-    const isPortraitMode = task ? inferTaskPortrait(task) : false;
-    const dimensions = task ? resolveMediaDimensions(task, isPortraitMode) : fallbackDimensions(isPortraitMode);
+    const isPortrait = task ? inferTaskAspectRatio(task, 16 / 9) < 1 : false;
+    const dimensions = task ? resolveMediaDimensions(task, isPortrait) : isPortrait ? PORTRAIT_FALLBACK : LANDSCAPE_FALLBACK;
 
-    if (item.kind === "failed") {
-      return {
-        type: "failed",
-        taskId: item.taskId,
-        width: dimensions.width,
-        height: dimensions.height,
-      };
+    if (item.kind === "failed" || item.kind === "expired") {
+      return { type: item.kind, taskId: item.taskId, ...dimensions };
     }
-
-    if (item.kind === "expired") {
-      return {
-        type: "expired",
-        taskId: item.taskId,
-        width: dimensions.width,
-        height: dimensions.height,
-      };
-    }
-
     if (item.kind === "video") {
       const poster = task ? extractVideoPoster(task) ?? extractImageUrls(task)[0] ?? undefined : undefined;
       return {
-        type: "video",
-        width: dimensions.width,
-        height: dimensions.height,
-        poster,
-        autoPlay: true,
-        controls: true,
-        loop: true,
-        playsInline: true,
-        preload: "metadata",
-        sources: [
-          {
-            src: item.url,
-            type: inferVideoMimeType(item.url),
-          },
-        ],
+        type: "video", ...dimensions, poster, autoPlay: true, controls: true, loop: true, playsInline: true, preload: "metadata",
+        sources: [{ src: item.url, type: inferVideoMimeType(item.url) }],
       };
     }
-
-    return {
-      src: item.url,
-      alt: item.taskId,
-      width: dimensions.width,
-      height: dimensions.height,
-      imageFit: "contain",
-    };
+    return { src: item.url, alt: item.taskId, ...dimensions, imageFit: "contain" };
   });
 }
 
 export function extractVideoPoster(task: VideoTaskDetail): string | null {
   const result = task.result;
-  if (!result || typeof result !== "object") {
-    return null;
-  }
-  const candidates = [
-    "local_thumbnail_url",
-    "thumbnail_url",
-    "local_poster_url",
-    "poster_url",
-    "cover_url",
-    "preview_image_url",
-    "first_frame_url",
-  ];
-  for (const key of candidates) {
+  if (!result || typeof result !== "object") return null;
+  for (const key of VIDEO_POSTER_KEYS) {
     const value = (result as Record<string, unknown>)[key];
-    if (typeof value === "string" && value.trim()) {
-      return value.trim();
-    }
+    if (typeof value === "string" && value.trim()) return value.trim();
   }
   return null;
 }
 
-export function inferTaskPortrait(task: VideoTaskDetail): boolean {
-  return inferTaskOrientation(task) === "portrait";
+export function inferTaskAspectRatio(task: VideoTaskDetail, fallback = task.asset_type === "video" ? 16 / 9 : 4 / 3): number {
+  const opts = task.provider_options ?? {};
+  const w = readProviderNumber(opts, "width");
+  const h = readProviderNumber(opts, "height");
+  if (w != null && h != null && w > 0 && h > 0) return w / h;
+  const ratio = parseRatioValue(task.resolution) ?? readRatioOption(opts, "aspect_ratio") ?? readRatioOption(opts, "size") ?? readRatioOption(opts, "orientation");
+  return ratio != null && ratio > 0 ? ratio : fallback;
 }
 
-export function inferTaskOrientation(task: VideoTaskDetail): MediaOrientation {
-  const ratio = parseResolutionRatio(task.resolution);
-  if (ratio != null) {
-    return toOrientation(ratio);
+function resolveMediaDimensions(task: VideoTaskDetail, isPortrait: boolean): { width: number; height: number } {
+  const opts = task.provider_options ?? {};
+  const w = readProviderNumber(opts, "width");
+  const h = readProviderNumber(opts, "height");
+  if (w != null && h != null && w > 0 && h > 0) return { width: w, height: h };
+  const parsed = parseDimensionPair(task.resolution);
+  if (parsed) {
+    if (parsed.width >= 128 && parsed.height >= 128) return { width: parsed.width, height: parsed.height };
+    const scale = 1600 / Math.max(parsed.width, parsed.height);
+    return { width: Math.max(1, Math.round(parsed.width * scale)), height: Math.max(1, Math.round(parsed.height * scale)) };
   }
-  const providerWidth = readNumber(task.provider_options ?? {}, "width");
-  const providerHeight = readNumber(task.provider_options ?? {}, "height");
-  if (providerWidth != null && providerHeight != null && providerWidth > 0) {
-    return toOrientation(providerWidth / providerHeight);
-  }
-  const providerRatio = readAspectRatio(task.provider_options ?? {}, "aspect_ratio");
-  if (providerRatio != null) {
-    return toOrientation(providerRatio);
-  }
-  return "landscape";
+  return isPortrait ? PORTRAIT_FALLBACK : LANDSCAPE_FALLBACK;
 }
 
-export function inferTaskAspectRatio(
-  task: VideoTaskDetail,
-  fallback = task.asset_type === "video" ? 16 / 9 : 4 / 3,
-): number {
-  const providerWidth = readNumber(task.provider_options ?? {}, "width");
-  const providerHeight = readNumber(task.provider_options ?? {}, "height");
-  if (providerWidth != null && providerHeight != null && providerWidth > 0 && providerHeight > 0) {
-    return providerWidth / providerHeight;
-  }
-  const ratio =
-    parseResolutionRatio(task.resolution) ??
-    readAspectRatio(task.provider_options ?? {}, "aspect_ratio") ??
-    readAspectRatio(task.provider_options ?? {}, "size") ??
-    readAspectRatio(task.provider_options ?? {}, "orientation");
-  if (ratio != null && ratio > 0) {
-    return ratio;
-  }
-  return fallback;
-}
-
-function resolveMediaDimensions(
-  task: VideoTaskDetail,
-  isPortraitMode: boolean,
-): { width: number; height: number } {
-  const providerWidth = readNumber(task.provider_options ?? {}, "width");
-  const providerHeight = readNumber(task.provider_options ?? {}, "height");
-  if (providerWidth != null && providerHeight != null && providerWidth > 0 && providerHeight > 0) {
-    return { width: providerWidth, height: providerHeight };
-  }
-
-  const resolutionDimensions = parseResolutionDimensions(task.resolution);
-  if (resolutionDimensions) {
-    return resolutionDimensions;
-  }
-
-  return fallbackDimensions(isPortraitMode);
-}
-
-function fallbackDimensions(isPortraitMode: boolean): { width: number; height: number } {
-  return isPortraitMode ? PORTRAIT_FALLBACK_DIMENSIONS : LANDSCAPE_FALLBACK_DIMENSIONS;
-}
-
-function parseResolutionDimensions(
-  value: string | null,
-): { width: number; height: number } | null {
-  if (!value) {
-    return null;
-  }
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) {
-    return null;
-  }
-  const match = normalized.match(/(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)/);
-  if (!match) {
-    return null;
-  }
-  const rawWidth = Number(match[1]);
-  const rawHeight = Number(match[2]);
-  if (!Number.isFinite(rawWidth) || !Number.isFinite(rawHeight) || rawWidth <= 0 || rawHeight <= 0) {
-    return null;
-  }
-  if (rawWidth >= 128 && rawHeight >= 128) {
-    return { width: rawWidth, height: rawHeight };
-  }
-
-  const scale = RATIO_FALLBACK_MAX_DIMENSION / Math.max(rawWidth, rawHeight);
-  return {
-    width: Math.max(1, Math.round(rawWidth * scale)),
-    height: Math.max(1, Math.round(rawHeight * scale)),
-  };
-}
-
-function parseResolutionRatio(value: string | null): number | null {
-  const dimensions = parseResolutionDimensions(value);
-  if (dimensions) {
-    return dimensions.width / dimensions.height;
-  }
-
-  if (!value) {
-    return null;
-  }
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) {
-    return null;
-  }
-  if (normalized.includes("portrait") || normalized.includes("vertical")) {
-    return 9 / 16;
-  }
-  if (normalized.includes("landscape") || normalized.includes("horizontal")) {
-    return 16 / 9;
-  }
+function parseRatioValue(value: string | null): number | null {
+  const parsed = parseDimensionPair(value);
+  if (parsed) return parsed.width / parsed.height;
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized.includes("portrait") || normalized.includes("vertical")) return 9 / 16;
+  if (normalized.includes("landscape") || normalized.includes("horizontal")) return 16 / 9;
   return null;
 }
 
-function readNumber(source: Record<string, unknown>, key: string): number | null {
+function readRatioOption(source: Record<string, unknown>, key: string): number | null {
   const value = source[key];
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const parsed = Number(value.trim());
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return null;
-}
-
-function readAspectRatio(source: Record<string, unknown>, key: string): number | null {
-  const value = source[key];
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return value;
-  }
-  if (typeof value !== "string") {
-    return null;
-  }
-  const ratio = parseResolutionRatio(value);
-  return ratio != null && ratio > 0 ? ratio : null;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  return typeof value === "string" ? parseRatioValue(value) : null;
 }
 
 function inferVideoMimeType(url: string): string {
-  const normalized = url.split("?")[0]?.toLowerCase() ?? "";
-  if (normalized.endsWith(".webm")) {
-    return "video/webm";
-  }
-  if (normalized.endsWith(".mov")) {
-    return "video/quicktime";
-  }
-  if (normalized.endsWith(".ogv") || normalized.endsWith(".ogg")) {
-    return "video/ogg";
-  }
-  if (normalized.endsWith(".m3u8")) {
-    return "application/x-mpegURL";
-  }
-  return "video/mp4";
-}
-
-function toOrientation(ratio: number): MediaOrientation {
-  if (!Number.isFinite(ratio) || ratio <= 0) {
-    return "landscape";
-  }
-  if (Math.abs(ratio - 1) < 0.001) {
-    return "square";
-  }
-  return ratio < 1 ? "portrait" : "landscape";
+  const clean = url.split("?")[0]?.toLowerCase() ?? "";
+  return VIDEO_MIME_TYPES.find(([ext]) => clean.endsWith(ext))?.[1] ?? "video/mp4";
 }

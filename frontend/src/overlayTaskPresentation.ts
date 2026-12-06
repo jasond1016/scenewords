@@ -1,49 +1,21 @@
 import type { TranslateFn } from "./i18n";
+import { formatAspectRatio, readProviderNumber } from "./lightbox";
 import type { RetryMode, VideoTaskDetail } from "./types";
 import type { SidebarCancelAction, SidebarRetryActions } from "./components/MediaDetailSidebar";
 
-function translateStatus(t: TranslateFn, status: string): string {
-  const key = `status.${status}`;
-  const translated = t(key);
-  return translated === key ? status : translated;
-}
-
 export function formatOverlayTaskStatus(task: VideoTaskDetail, t: TranslateFn): string {
-  if (task.asset_type === "image") {
+  const prefix = task.asset_type === "image" ? "works.imageStatus" : task.asset_type === "video" ? "works.videoStatus" : "";
+  if (prefix) {
     if (task.status === "queued") {
-      if (task.queue_position != null) {
-        return t("works.imageStatusQueuedWithPosition", { position: task.queue_position });
-      }
-      return t("works.imageStatusQueued");
+      return task.queue_position != null ? t(`${prefix}QueuedWithPosition`, { position: task.queue_position }) : t(`${prefix}Queued`);
     }
-    if (task.status === "running") {
-      return t("works.imageStatusRunning");
-    }
-    if (task.status === "succeeded") {
-      return t("works.imageStatusSucceeded");
-    }
+    if (task.status === "running") return t(`${prefix}Running`);
+    if (task.status === "succeeded") return t(`${prefix}Succeeded`);
   }
-
-  if (task.asset_type === "video") {
-    if (task.status === "queued") {
-      if (task.queue_position != null) {
-        return t("works.videoStatusQueuedWithPosition", { position: task.queue_position });
-      }
-      return t("works.videoStatusQueued");
-    }
-    if (task.status === "running") {
-      return t("works.videoStatusRunning");
-    }
-    if (task.status === "succeeded") {
-      return t("works.videoStatusSucceeded");
-    }
-  }
-
-  if (task.status === "queued" && task.queue_position != null) {
-    return t("works.statusQueuedWithPosition", { position: task.queue_position });
-  }
-
-  return translateStatus(t, task.status);
+  if (task.status === "queued" && task.queue_position != null) return t("works.statusQueuedWithPosition", { position: task.queue_position });
+  const key = `status.${task.status}`;
+  const translated = t(key);
+  return translated === key ? task.status : translated;
 }
 
 interface BuildSidebarTaskActionsOptions {
@@ -59,85 +31,46 @@ interface BuildSidebarTaskActionsOptions {
   onRetry: (mode: RetryMode) => void;
 }
 
-interface MediaSidebarActions {
+export function buildMediaSidebarActions(options: BuildSidebarTaskActionsOptions): {
   onDelete: () => void;
   deleteDisabled?: boolean;
   cancelAction?: SidebarCancelAction;
   retryActions?: SidebarRetryActions;
-}
-
-export function buildMediaSidebarActions(
-  options: BuildSidebarTaskActionsOptions,
-): MediaSidebarActions {
+} {
   const {
-    task,
-    t,
-    deleteDisabled,
-    retryDisabled,
-    showBothRetryActions,
-    retryModeDefault,
-    supportsSeedRetry = true,
-    onDeleteConfirmed,
-    onCancelConfirmed,
-    onRetry,
+    task, t, deleteDisabled, retryDisabled, showBothRetryActions, retryModeDefault,
+    supportsSeedRetry = true, onDeleteConfirmed, onCancelConfirmed, onRetry,
   } = options;
   const shortTaskId = task.task_id.slice(0, 8);
   const isInProgress = task.status === "queued" || task.status === "running";
 
   const onDelete = () => {
-    const confirmed = window.confirm(t("works.deleteConfirm", { taskId: shortTaskId }));
-    if (!confirmed) {
-      return;
-    }
-    onDeleteConfirmed();
+    if (window.confirm(t("works.deleteConfirm", { taskId: shortTaskId }))) onDeleteConfirmed();
   };
 
-  const cancelAction = isInProgress
-    ? {
-        disabled: deleteDisabled ?? false,
-        onCancel: () => {
-          const confirmed = window.confirm(t("works.cancelConfirm", { taskId: shortTaskId }));
-          if (!confirmed) {
-            return;
-          }
-          onCancelConfirmed();
-        },
-      }
-    : undefined;
+  const cancelAction = isInProgress ? {
+    disabled: deleteDisabled ?? false,
+    onCancel: () => { if (window.confirm(t("works.cancelConfirm", { taskId: shortTaskId }))) onCancelConfirmed(); },
+  } : undefined;
 
-  const retryActions = isInProgress
-    ? undefined
-    : !supportsSeedRetry
+  const seedLabel = (mode: RetryMode) => t(mode === "same_seed" ? "common.retrySameSeed" : "common.retryNewSeed");
+  const retryActions: SidebarRetryActions | undefined = isInProgress ? undefined : !supportsSeedRetry
+    ? { disabled: retryDisabled ?? false, defaultLabel: t("works.generateAgain"), onDefault: () => onRetry("same_seed") }
+    : showBothRetryActions
       ? {
           disabled: retryDisabled ?? false,
-          defaultLabel: t("works.generateAgain"),
-          onDefault: () => onRetry("same_seed"),
-        }
-      : showBothRetryActions
-      ? {
-          disabled: retryDisabled ?? false,
-          sameSeedLabel: t("works.retry", { mode: t("common.retrySameSeed") }),
-          newSeedLabel: t("works.retry", { mode: t("common.retryNewSeed") }),
+          sameSeedLabel: t("works.retry", { mode: seedLabel("same_seed") }),
+          newSeedLabel: t("works.retry", { mode: seedLabel("new_seed") }),
           onSameSeed: () => onRetry("same_seed"),
           onNewSeed: () => onRetry("new_seed"),
         }
       : {
           disabled: retryDisabled ?? false,
-          defaultLabel: t("works.retry", {
-            mode:
-              retryModeDefault === "same_seed"
-                ? t("common.retrySameSeed")
-                : t("common.retryNewSeed"),
-          }),
+          defaultLabel: t("works.retry", { mode: seedLabel(retryModeDefault) }),
           onDefault: () => onRetry(retryModeDefault),
         };
 
-  return {
-    onDelete,
-    deleteDisabled,
-    cancelAction,
-    retryActions,
-  };
+  return { onDelete, deleteDisabled, cancelAction, retryActions };
 }
 
 const SEEDLESS_PROVIDER_IDS = new Set(["nano_banana2", "veo31"]);
@@ -146,93 +79,26 @@ export function providerSupportsSeedRetry(providerId: string): boolean {
   return !SEEDLESS_PROVIDER_IDS.has(providerId);
 }
 
-export function deriveTaskFormatMeta(task: VideoTaskDetail): {
-  ratio: string | null;
-  resolution: string | null;
-} {
+export function deriveTaskFormatMeta(task: VideoTaskDetail): { ratio: string | null; resolution: string | null } {
   const fromResolution = parseResolutionMeta(task.resolution);
-  const providerWidth = readNumber(task.provider_options ?? {}, "width");
-  const providerHeight = readNumber(task.provider_options ?? {}, "height");
-
-  const ratio =
-    fromResolution.ratio ||
-    (providerWidth != null && providerHeight != null && providerWidth > 0 && providerHeight > 0
-      ? normalizeAspectRatio(providerWidth, providerHeight)
-      : "");
-
-  const resolution =
-    fromResolution.size ||
-    (providerWidth != null && providerHeight != null && providerWidth > 0 && providerHeight > 0
-      ? summarizeResolution(providerWidth, providerHeight)
-      : "");
-
+  const opts = task.provider_options ?? {};
+  const w = readProviderNumber(opts, "width");
+  const h = readProviderNumber(opts, "height");
+  const hasProviderDims = w != null && h != null && w > 0 && h > 0;
   return {
-    ratio: ratio || null,
-    resolution: resolution || null,
+    ratio: (fromResolution.ratio || (hasProviderDims ? formatAspectRatio(w, h) : "")) || null,
+    resolution: (fromResolution.size || (hasProviderDims ? `${w} × ${h}` : "")) || null,
   };
 }
 
 function parseResolutionMeta(raw: string | null): { ratio: string; size: string } {
   const normalized = raw?.trim().toLowerCase() ?? "";
-  if (!normalized) {
-    return { ratio: "", size: "" };
-  }
-
-  const ratioMatch = normalized.match(/^(\d+)\s*:\s*(\d+)$/);
-  if (ratioMatch && Number(ratioMatch[1]) > 0 && Number(ratioMatch[2]) > 0) {
-    return {
-      ratio: `${Number(ratioMatch[1])}:${Number(ratioMatch[2])}`,
-      size: "",
-    };
-  }
-
-  const resolutionMatch = normalized.match(/^(\d+)\s*[x]\s*(\d+)$/);
-  if (resolutionMatch) {
-    const width = Number(resolutionMatch[1]);
-    const height = Number(resolutionMatch[2]);
-    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
-      return {
-        ratio: normalizeAspectRatio(width, height),
-        size: summarizeResolution(width, height),
-      };
-    }
-  }
-
-  return { ratio: "", size: "" };
-}
-
-function summarizeResolution(width: number, height: number): string {
-  return `${width} × ${height}`;
-}
-
-function readNumber(source: Record<string, unknown>, key: string): number | null {
-  const value = source[key];
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const parsed = Number(value.trim());
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-  return null;
-}
-
-function normalizeAspectRatio(width: number, height: number): string {
-  const divisor = greatestCommonDivisor(width, height);
-  return `${Math.round(width / divisor)}:${Math.round(height / divisor)}`;
-}
-
-function greatestCommonDivisor(left: number, right: number): number {
-  let a = Math.abs(Math.round(left));
-  let b = Math.abs(Math.round(right));
-  while (b !== 0) {
-    const remainder = a % b;
-    a = b;
-    b = remainder;
-  }
-  return a || 1;
+  const match = normalized.match(/^(\d+)\s*([:x])\s*(\d+)$/);
+  if (!match) return { ratio: "", size: "" };
+  const w = Number(match[1]);
+  const h = Number(match[3]);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return { ratio: "", size: "" };
+  return match[2] === ":" ? { ratio: `${w}:${h}`, size: "" } : { ratio: formatAspectRatio(w, h), size: `${w} × ${h}` };
 }
 
 export function describeTaskPrompt(prompt: string): { text: string; modification: boolean } {

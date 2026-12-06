@@ -1,150 +1,60 @@
-import { useEffect, useLayoutEffect, useState } from "react";
-
-export function readFavoriteTaskIds(storageKey: string): string[] {
-  if (typeof localStorage === "undefined") {
-    return [];
-  }
-  const raw = localStorage.getItem(storageKey);
-  if (!raw) {
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return parsed.filter((item): item is string => typeof item === "string");
-  } catch {
-    return [];
-  }
-}
-
-export function useCompactOverlayInfo(isOpen: boolean) {
-  const [isInfoHidden, setIsInfoHidden] = useState(true);
-
-  useEffect(() => {
-    setIsInfoHidden(true);
-  }, [isOpen]);
-
-  return { isInfoHidden, setIsInfoHidden };
-}
+import { useEffect, useLayoutEffect } from "react";
 
 export function useEscapeToClose(isOpen: boolean, onClose: () => void) {
   useEffect(() => {
-    if (!isOpen) {
-      return;
-    }
+    if (!isOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
+      if (event.key === "Escape") onClose();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [isOpen, onClose]);
 }
 
+function canScrollContainer(container: HTMLElement, deltaY: number): boolean {
+  const maxScrollTop = container.scrollHeight - container.clientHeight;
+  if (maxScrollTop <= 0) return false;
+  if (deltaY < 0 && container.scrollTop <= 0) return false;
+  if (deltaY > 0 && container.scrollTop >= maxScrollTop - 1) return false;
+  return true;
+}
+
+function findAllowedContainers(target: EventTarget | null): HTMLElement[] {
+  if (!(target instanceof Element)) return [];
+  const containers: HTMLElement[] = [];
+  for (let cur: Element | null = target; cur; cur = cur.parentElement) {
+    if (cur instanceof HTMLElement && cur.matches("[data-overlay-scroll='allow']")) {
+      containers.push(cur);
+    }
+  }
+  return containers;
+}
+
+function guardOverlayScroll(event: Event, deltaY: number) {
+  if (event.target instanceof Element && event.target.closest("[data-overlay-gesture='allow']")) return;
+  const containers = findAllowedContainers(event.target);
+  if (!containers.length || !containers.some((c) => canScrollContainer(c, deltaY))) {
+    event.preventDefault();
+  }
+}
+
 export function useOverlayScrollLock(isOpen: boolean) {
   useLayoutEffect(() => {
-    if (!isOpen) {
-      return;
-    }
+    if (!isOpen) return;
     const root = document.documentElement;
     const body = document.body;
-    const prevRootOverflow = root.style.overflow;
-    const prevBodyOverflow = body.style.overflow;
-    const prevRootOverscrollBehavior = root.style.overscrollBehavior;
-    const prevBodyOverscrollBehavior = body.style.overscrollBehavior;
-    const allowScrollSelector = "[data-overlay-scroll='allow']";
-    const allowGestureSelector = "[data-overlay-gesture='allow']";
-
+    const prev = [root.style.overflow, body.style.overflow, root.style.overscrollBehavior, body.style.overscrollBehavior];
     let lastTouchY: number | null = null;
 
-    const findAllowedContainers = (target: EventTarget | null): HTMLElement[] => {
-      if (!(target instanceof Element)) {
-        return [];
-      }
-
-      const containers: HTMLElement[] = [];
-      let current: Element | null = target;
-      while (current) {
-        if (current.matches(allowScrollSelector) && current instanceof HTMLElement) {
-          containers.push(current);
-        }
-        current = current.parentElement;
-      }
-      return containers;
+    const onTouchStart = (e: TouchEvent) => { lastTouchY = e.touches.length ? e.touches[0].clientY : null; };
+    const onTouchEnd = () => { lastTouchY = null; };
+    const onTouchMove = (e: TouchEvent) => {
+      const y = e.touches[0]?.clientY ?? lastTouchY ?? 0;
+      const deltaY = -(y - (lastTouchY ?? y));
+      lastTouchY = y;
+      guardOverlayScroll(e, deltaY);
     };
-
-    const isGestureTarget = (target: EventTarget | null): boolean => {
-      if (!(target instanceof Element)) {
-        return false;
-      }
-      return Boolean(target.closest(allowGestureSelector));
-    };
-
-    const canScrollContainer = (container: HTMLElement, deltaY: number): boolean => {
-      const maxScrollTop = container.scrollHeight - container.clientHeight;
-      if (maxScrollTop <= 0) {
-        return false;
-      }
-      const atTop = container.scrollTop <= 0;
-      const atBottom = container.scrollTop >= maxScrollTop - 1;
-      if (deltaY < 0 && atTop) {
-        return false;
-      }
-      if (deltaY > 0 && atBottom) {
-        return false;
-      }
-      return true;
-    };
-
-    const onTouchStart = (event: TouchEvent) => {
-      if (!event.touches.length) {
-        lastTouchY = null;
-        return;
-      }
-      lastTouchY = event.touches[0].clientY;
-    };
-    const onTouchEnd = () => {
-      lastTouchY = null;
-    };
-    const onTouchMove = (event: TouchEvent) => {
-      if (isGestureTarget(event.target)) {
-        return;
-      }
-      const containers = findAllowedContainers(event.target);
-      if (!containers.length) {
-        event.preventDefault();
-        return;
-      }
-      const currentY = event.touches[0]?.clientY ?? lastTouchY ?? 0;
-      const deltaY = currentY - (lastTouchY ?? currentY);
-      lastTouchY = currentY;
-      const intendedScrollDelta = -deltaY;
-      const scrollContainer = containers.find((container) =>
-        canScrollContainer(container, intendedScrollDelta),
-      );
-      if (!scrollContainer) {
-        event.preventDefault();
-      }
-    };
-    const onWheel = (event: WheelEvent) => {
-      if (isGestureTarget(event.target)) {
-        return;
-      }
-      const containers = findAllowedContainers(event.target);
-      if (!containers.length) {
-        event.preventDefault();
-        return;
-      }
-      const scrollContainer = containers.find((container) =>
-        canScrollContainer(container, event.deltaY),
-      );
-      if (!scrollContainer) {
-        event.preventDefault();
-      }
-    };
+    const onWheel = (e: WheelEvent) => guardOverlayScroll(e, e.deltaY);
 
     root.style.overflow = "hidden";
     body.style.overflow = "hidden";
@@ -162,10 +72,7 @@ export function useOverlayScrollLock(isOpen: boolean) {
       document.removeEventListener("touchcancel", onTouchEnd, true);
       document.removeEventListener("touchmove", onTouchMove, true);
       document.removeEventListener("wheel", onWheel, true);
-      root.style.overflow = prevRootOverflow;
-      body.style.overflow = prevBodyOverflow;
-      root.style.overscrollBehavior = prevRootOverscrollBehavior;
-      body.style.overscrollBehavior = prevBodyOverscrollBehavior;
+      [root.style.overflow, body.style.overflow, root.style.overscrollBehavior, body.style.overscrollBehavior] = prev;
     };
   }, [isOpen]);
 }
