@@ -916,12 +916,6 @@ select.input-base {
 .ref-chip-preview { display: flex; align-items: center; justify-content: center; min-width: 44px; height: 44px; border: none; padding: 0; background: transparent; cursor: pointer; }
 .ref-chip-preview:focus-visible, .ref-chip-attachment .ref-chip-remove:focus-visible { outline: 2px solid var(--c-accent); outline-offset: -3px; }
 
-.reference-preview-header { position: fixed; top: var(--header-top); left: var(--header-left); right: var(--header-right); display: flex; align-items: center; min-height: var(--control-target); padding-left: calc(var(--control-target) + var(--header-inset)); color: var(--c-on-media); & p { border-radius: var(--radius-full); padding: 6px 12px; background: var(--c-overlay-chip); } }
-.reference-preview-close { position: absolute; top: 0; left: 0; }
-.reference-preview-nav { position: absolute; z-index: 1; }
-.reference-preview-nav--previous { left: 0; }
-.reference-preview-nav--next { right: 0; }
-
 .composer-upload-help { margin: 8px 0 0; font-size: var(--text-caption); line-height: 1.6; color: var(--c-text-secondary); overflow-wrap: anywhere; }
 .composer-advanced {
   position: fixed; inset: auto 0 0; margin: auto auto max(12px, env(safe-area-inset-bottom)); width: min(620px, calc(100% - 24px)); max-width: none;

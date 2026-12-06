@@ -1,84 +1,20 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type ChangeEvent,
-  type DragEvent,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ChangeEvent, type DragEvent } from "react";
 import { createPortal } from "react-dom";
-import Lightbox from "yet-another-react-lightbox";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
-import {
-  ArrowRight,
-  CaretLeft,
-  CaretRight,
-  Check,
-  CircleNotch,
-  CloudArrowUp,
-  Faders,
-  ImageSquare,
-  Images,
-  ClockCounterClockwise,
-  Plus,
-  UploadSimple,
-  VideoCamera,
-  X,
-  CaretDown,
-  Shapes,
-  UsersThree,
-} from "@phosphor-icons/react";
-import {
-  createScene,
-  createVideoTask,
-  fetchScene,
-  fetchScenes,
-  fetchSubjects,
-  fetchUploadedFileBinary,
-  uploadFile,
-} from "../api";
+import { ArrowRight, Check, CircleNotch, CloudArrowUp, Faders, ImageSquare, Images, ClockCounterClockwise, Plus, UploadSimple, VideoCamera, X, CaretDown, Shapes, UsersThree } from "@phosphor-icons/react";
+import { createScene, createVideoTask, fetchScene, fetchScenes, fetchSubjects, uploadFile } from "../api";
 import { localizeDynamicField, useI18n } from "../i18n";
 import { useFeedbackTimeout, useMutationFeedback } from "../useActionFeedback";
-import {
-  useAppSettingsStore,
-  type AppSettingsState,
-  type ProviderGenerationDefaults,
-} from "../state";
-import type {
-  ProviderCatalogResponse,
-  ProviderInfo,
-  ProviderModelInfo,
-  ProviderModelOperationInfo,
-  ProviderOperationField,
-  SubjectAsset,
-  VideoGenerationRequest,
-  VideoTaskDetail,
-} from "../types";
-import {
-  durationOptionsFromField,
-  cleanComposerStorage,
-  errorMessage,
-  extractImageOutputs,
-  extractImageUrls,
-  extractVideoUrl,
-  fieldKey,
-  fieldStorageKey,
-  findField,
-  isDurationField,
-  isFieldEmpty,
-  parseFieldValue,
-  valueToStoredString,
-} from "../utils";
+import { useAppSettingsStore, type AppSettingsState, type ProviderGenerationDefaults } from "../state";
+import type { ProviderCatalogResponse, ProviderInfo, ProviderModelInfo, ProviderModelOperationInfo, ProviderOperationField, SubjectAsset, VideoGenerationRequest, VideoTaskDetail } from "../types";
+import { durationOptionsFromField, cleanComposerStorage, errorMessage, extractImageOutputs, extractImageUrls, extractVideoUrl, fieldKey, fieldStorageKey, findField, isFieldEmpty, parseFieldValue, valueToStoredString } from "../utils";
 import { CreateTopBar } from "../components/AppTopBar";
-import { UploadedImage } from "../components/UploadedImage";
+import { AttachmentChip, UploadedImage } from "../components/UploadedImage";
 import { WorkDetailOverlay } from "../components/WorkDetailOverlay";
 import { SessionResultActions, type SessionImageAction } from "../components/SessionResultActions";
 import { SessionImage } from "../components/SessionImage";
-import { buildLightboxItems } from "../lightbox";
+import { buildLightboxItems, gcd, parseDimensionPair } from "../lightbox";
 import { buildVersionEditPrompt, getImageResizeOptions, runRetryTask, runTaskAction, submitHighResolutionCandidate, type HighResolutionCandidatePayload, type TaskActionPayload } from "../overlayTaskActions";
 import { buildMediaSidebarActions, describeTaskPrompt, providerSupportsSeedRetry } from "../overlayTaskPresentation";
 import { prepareMediaFile, startMediaDownload } from "../mediaExport";
@@ -93,60 +29,11 @@ interface Props {
 }
 
 const RECENT_PROMPTS_KEY = "scenewords_recent_prompts_v1";
-const MAX_RECENT_PROMPTS = 20;
 const COMPOSER_PROMPT_MIN_ROWS = 1;
 const COMPOSER_PROMPT_MAX_ROWS = 8;
-const LAST_SUBMITTED_TASK_KEY = "scenewords_last_submitted_task_v1";
-const LAST_SUBMITTED_TASK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const ACTIVE_SESSION_POLL_INTERVAL_MS = 4_000;
 const IDLE_SESSION_POLL_INTERVAL_MS = 20_000;
-const VIDEO_PROVIDER_PRIORITY = ["veo31"];
-const SHARED_IMAGE_SOURCE_FIELD_KEY = "shared_image_source_file_ids";
-
-interface RecentPromptEntry {
-  text: string;
-  provider: string;
-  model: string;
-  operation: string;
-  usedAt: string;
-  pinned: boolean;
-}
-
-interface ImageModelVariant {
-  familyId: string;
-  familyLabel: string;
-  provider: ProviderInfo;
-  model: ProviderModelInfo;
-  resolutionKey: "1k" | "2k" | "4k";
-  resolutionLabel: "1K" | "2K" | "4K";
-  asyncEnabled: boolean;
-  generateOperation: ProviderModelOperationInfo | null;
-  editOperation: ProviderModelOperationInfo | null;
-}
-
-interface ImageModelFamily {
-  id: string;
-  label: string;
-  provider: ProviderInfo;
-  variants: ImageModelVariant[];
-}
-
-interface VideoModelVariant {
-  familyId: string;
-  familyLabel: string;
-  provider: ProviderInfo;
-  model: ProviderModelInfo;
-  operation: ProviderModelOperationInfo | null;
-  resolutionKey: "720p" | "4k";
-  resolutionLabel: "720P" | "4K";
-}
-
-interface VideoModelFamily {
-  id: string;
-  label: string;
-  provider: ProviderInfo;
-  variants: VideoModelVariant[];
-}
+const TIER_ORDER = new Map(["1K", "2K", "720P", "1080P", "4K"].map((tier, idx) => [tier, idx]));
 
 export function CreatePage(props: Props) {
   const { catalog, loading, catalogError, onRetryCatalog } = props;
@@ -190,9 +77,6 @@ export function CreatePage(props: Props) {
   const uploadHelp = t("create.uploadHelp", { size: Number((maxUploadBytes / 1024 / 1024).toFixed(2)) });
   useEffect(cleanComposerStorage, []);
   const [expandedFailureTaskId, setExpandedFailureTaskId] = useState<string | null>(null);
-  const [lastSubmittedTaskId, setLastSubmittedTaskId] = useState<string | null>(() =>
-    readLastSubmittedTaskId(),
-  );
   const skipNextPendingClearHydrationRef = useRef(false);
   const openSessionRequestRef = useRef(0);
   const mountedRef = useRef(false);
@@ -307,25 +191,18 @@ export function CreatePage(props: Props) {
   }, [sceneId, sessionScope, resolvedSessionScope, activeSessionQuery.data]);
   const sessionContextReady = !sceneId || Boolean(activeSessionQuery.data && resolvedSessionScope === sessionScope);
   const sessionUnavailable = Boolean(sceneId) && (activeSessionQuery.isError || activeSessionQuery.fetchStatus === "paused");
+  const invalidateSessionQueries = (targetSceneId?: string | null) => Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["tasks", settings.gatewayToken] }),
+    queryClient.invalidateQueries({ queryKey: ["scenes", settings.gatewayToken] }),
+    ...(targetSceneId !== undefined ? [queryClient.invalidateQueries({ queryKey: sceneQueryKey(targetSceneId || "") })] : []),
+  ]);
   const retryMutation = useMutation({
     mutationFn: (task: VideoTaskDetail) => runRetryTask({ task, mode: "same_seed" }, settings.gatewayToken),
-    onSuccess: async (response) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["tasks", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: ["scenes", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: sceneQueryKey(response.scene_id ?? "") }),
-      ]);
-    },
+    onSuccess: (response) => invalidateSessionQueries(response.scene_id ?? ""),
   });
   const sessionActionMutation = useMutation({
     mutationFn: (payload: TaskActionPayload) => runTaskAction(payload, settings.gatewayToken),
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["tasks", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: ["scenes", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: sceneQueryKey(sceneId) }),
-      ]);
-    },
+    onSuccess: () => invalidateSessionQueries(sceneId),
   });
   const sessionDownloadRequest = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -342,26 +219,13 @@ export function CreatePage(props: Props) {
   });
   const regenerateMutation = useMutation({
     mutationFn: (task: VideoTaskDetail) => runRetryTask({
-      task,
-      mode: providerSupportsSeedRetry(task.provider) ? "new_seed" : "same_seed",
+      task, mode: providerSupportsSeedRetry(task.provider) ? "new_seed" : "same_seed",
     }, settings.gatewayToken),
-    onSuccess: async (response) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["tasks", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: ["scenes", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: sceneQueryKey(response.scene_id ?? "") }),
-      ]);
-    },
+    onSuccess: (response) => invalidateSessionQueries(response.scene_id ?? ""),
   });
   const highResolutionCandidateMutation = useMutation({
     mutationFn: (payload: HighResolutionCandidatePayload) => submitHighResolutionCandidate(payload, settings.gatewayToken),
-    onSuccess: async (response) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["tasks", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: ["scenes", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: sceneQueryKey(response.scene_id ?? "") }),
-      ]);
-    },
+    onSuccess: (response) => invalidateSessionQueries(response.scene_id ?? ""),
   });
   useMutationFeedback(retryMutation, sceneId);
   useMutationFeedback(sessionActionMutation, sceneId);
@@ -420,191 +284,46 @@ export function CreatePage(props: Props) {
   }, [operationId, selectedModel]);
   const canCompose = sessionContextReady && composerDraft.ready && Boolean(selectedModel && selectedOperation && selectedProvider
     && isImageProviderType(selectedProvider.type) === (currentGenerationKind === "image"));
-  const promptField = useMemo(
-    () =>
-      selectedOperation?.fields.find(
-        (field) => field.target === "request" && field.key === "prompt",
-      ) ?? null,
-    [selectedOperation],
-  );
-  const durationField = useMemo(
-    () => findField(selectedOperation, "duration_sec"),
-    [selectedOperation],
-  );
-  const resolutionField = useMemo(
-    () => findField(selectedOperation, "resolution"),
-    [selectedOperation],
-  );
-  const orientationField = useMemo(
-    () =>
-      selectedOperation?.fields.find(
-        (field) => field.target === "provider_options" && field.key === "orientation_mode",
-      ) ?? null,
-    [selectedOperation],
-  );
-  const qualityField = useMemo(
-    () =>
-      selectedOperation?.fields.find(
-        (field) =>
-          field.target === "provider_options" &&
-          (field.key === "quality" || field.key === "resolution_tier"),
-      ) ?? null,
-    [selectedOperation],
-  );
-  const backgroundField = useMemo(
-    () =>
-      selectedOperation?.fields.find(
-        (field) => field.target === "provider_options" && field.key === "background",
-      ) ?? null,
-    [selectedOperation],
-  );
-  const outputFormatField = useMemo(
-    () =>
-      selectedOperation?.fields.find(
-        (field) => field.target === "provider_options" && field.key === "output_format",
-      ) ?? null,
-    [selectedOperation],
-  );
+  const promptField = useMemo(() => selectedOperation?.fields.find((f) => f.target === "request" && f.key === "prompt") ?? null, [selectedOperation]);
+  const durationField = useMemo(() => findField(selectedOperation, "duration_sec"), [selectedOperation]);
+  const resolutionField = useMemo(() => findField(selectedOperation, "resolution"), [selectedOperation]);
+  const orientationField = useMemo(() => findOptField(selectedOperation, "orientation_mode"), [selectedOperation]);
+  const qualityField = useMemo(() => findOptField(selectedOperation, "quality", "resolution_tier"), [selectedOperation]);
+  const backgroundField = useMemo(() => findOptField(selectedOperation, "background"), [selectedOperation]);
+  const outputFormatField = useMemo(() => findOptField(selectedOperation, "output_format"), [selectedOperation]);
   const usesOfficialGptImage25Parameters = currentGenerationKind === "image" && Boolean(outputFormatField);
   const quickMediaFields = useMemo(() => {
-    if (!selectedOperation) {
-      return [];
-    }
-    const excluded = new Set<string>();
-    if (promptField) {
-      excluded.add(fieldKey(promptField));
-    }
-    if (durationField) {
-      excluded.add(fieldKey(durationField));
-    }
-    if (resolutionField) {
-      excluded.add(fieldKey(resolutionField));
-    }
-    if (qualityField) {
-      excluded.add(fieldKey(qualityField));
-    }
-    if (orientationField) {
-      excluded.add(fieldKey(orientationField));
-    }
-    const fileFields = selectedOperation.fields.filter((field) => {
-      if (excluded.has(fieldKey(field))) {
-        return false;
-      }
-      return field.input_type === "file" || field.input_type === "file_list";
-    });
-    const required = fileFields.filter((field) => field.required);
-    if (required.length) {
-      return required;
-    }
-    return fileFields.slice(0, 1);
+    if (!selectedOperation) return [];
+    const excluded = new Set([promptField, durationField, resolutionField, qualityField, orientationField].filter((f): f is ProviderOperationField => f !== null).map(fieldKey));
+    const fileFields = selectedOperation.fields.filter((f) => !excluded.has(fieldKey(f)) && (f.input_type === "file" || f.input_type === "file_list"));
+    const required = fileFields.filter((f) => f.required);
+    return required.length ? required : fileFields.slice(0, 1);
   }, [durationField, orientationField, promptField, qualityField, resolutionField, selectedOperation]);
   const advancedFields = useMemo(() => {
-    if (!selectedOperation) {
-      return [];
-    }
+    if (!selectedOperation) return [];
     if (usesOfficialGptImage25Parameters) {
-      return selectedOperation.fields.filter((field) =>
-        ["output_format", "n", ...(selectedOperation.id === "edit" ? ["input_fidelity"] : [])].includes(field.key));
+      return selectedOperation.fields.filter((f) => ["output_format", "n", ...(selectedOperation.id === "edit" ? ["input_fidelity"] : [])].includes(f.key));
     }
     if (selectedProvider?.type === "tuzi_veo") {
-      return selectedOperation.fields.filter((field) =>
-        field.key === "input_reference_file_ids" ||
-        (field.key === "end_frame_file_id" &&
-          ((files["provider_options:start_frame_file_id"]?.length ?? 0) > 0 ||
-            (reusedFileIds["provider_options:start_frame_file_id"]?.length ?? 0) > 0)));
+      const hasStart = (files["provider_options:start_frame_file_id"]?.length ?? 0) > 0 || (reusedFileIds["provider_options:start_frame_file_id"]?.length ?? 0) > 0;
+      return selectedOperation.fields.filter((f) => f.key === "input_reference_file_ids" || (f.key === "end_frame_file_id" && hasStart));
     }
     return [];
   }, [files, reusedFileIds, selectedProvider?.type, selectedOperation, usesOfficialGptImage25Parameters]);
-  const imageProviders = useMemo(
-    () => listVisibleProvidersByKind(providers, "image"),
-    [providers],
-  );
-  const videoProviders = useMemo(
-    () => listVisibleProvidersByKind(providers, "video"),
-    [providers],
-  );
-  const providerChoices = useMemo(
-    () => listVisibleProvidersByKind(providers, currentGenerationKind),
-    [currentGenerationKind, providers],
-  );
-  const imageModelFamilies = useMemo(
-    () =>
-      currentGenerationKind === "image" ? collectImageModelFamilies(providerChoices) : [],
-    [currentGenerationKind, providerChoices],
-  );
-  const videoModelFamilies = useMemo(
-    () =>
-      currentGenerationKind === "video" ? collectTuziVideoModelFamilies(providerChoices) : [],
-    [currentGenerationKind, providerChoices],
-  );
-  const currentImageFamily = useMemo(() => {
-    if (!imageModelFamilies.length) {
-      return null;
-    }
-    return (
-      imageModelFamilies.find((family) =>
-        family.variants.some((variant) => variant.model.name === modelName),
-      ) ?? imageModelFamilies[0]
-    );
-  }, [imageModelFamilies, modelName]);
-  const currentImageVariant = useMemo(() => {
-    if (!currentImageFamily) {
-      return null;
-    }
-    return (
-      currentImageFamily.variants.find((variant) => variant.model.name === modelName) ??
-      currentImageFamily.variants[0] ??
-      null
-    );
-  }, [currentImageFamily, modelName]);
-  const currentVideoFamily = useMemo(() => {
-    if (!videoModelFamilies.length) {
-      return null;
-    }
-    return (
-      videoModelFamilies.find((family) =>
-        family.variants.some((variant) => variant.model.name === modelName),
-      ) ?? videoModelFamilies[0]
-    );
-  }, [modelName, videoModelFamilies]);
-  const currentVideoVariant = useMemo(() => {
-    if (!currentVideoFamily) {
-      return null;
-    }
-    return (
-      currentVideoFamily.variants.find((variant) => variant.model.name === modelName) ??
-      currentVideoFamily.variants[0] ??
-      null
-    );
-  }, [currentVideoFamily, modelName]);
-  const videoResolutionChoices = useMemo(
-    () =>
-      currentVideoFamily
-        ? Array.from(
-            new Map(
-              currentVideoFamily.variants.map((variant) => [
-                variant.resolutionKey,
-                variant.resolutionLabel,
-              ]),
-            ).values(),
-          )
-        : [],
-    [currentVideoFamily],
-  );
-  const imageResolutionChoices = useMemo(
-    () =>
-      currentImageFamily
-        ? Array.from(
-            new Map(
-              currentImageFamily.variants.map((variant) => [
-                variant.resolutionKey,
-                variant.resolutionLabel,
-              ]),
-            ).values(),
-          )
-        : [],
-    [currentImageFamily],
-  );
+  const imageProviders = useMemo(() => listVisibleProvidersByKind(providers, "image"), [providers]);
+  const videoProviders = useMemo(() => listVisibleProvidersByKind(providers, "video"), [providers]);
+  const providerChoices = useMemo(() => listVisibleProvidersByKind(providers, currentGenerationKind), [currentGenerationKind, providers]);
+  const editOperation = useMemo(() => selectedModel?.operations.find((op) => op.id === "edit") ?? null, [selectedModel]);
+  const generateOperation = useMemo(() => selectedModel?.operations.find((op) => op.id === "generate") ?? null, [selectedModel]);
+  const usesTierPicker = currentGenerationKind === "image" || selectedProvider?.type === "tuzi_veo";
+  const tierChoices = useMemo(() => {
+    if (!usesTierPicker || !selectedProvider) return [];
+    return Array.from(new Set(selectedProvider.models.map((m) => getModelTierLabel(m, currentGenerationKind))))
+      .sort((a, b) => (TIER_ORDER.get(a) ?? 99) - (TIER_ORDER.get(b) ?? 99));
+  }, [usesTierPicker, selectedProvider, currentGenerationKind]);
+  const currentTierLabel = selectedModel
+    ? getModelTierLabel(selectedModel, currentGenerationKind)
+    : currentGenerationKind === "image" ? "1K" : "";
   useLayoutEffect(() => {
     if (!openPopover) {
       return;
@@ -670,25 +389,8 @@ export function CreatePage(props: Props) {
     document.addEventListener("keydown", dismiss, true);
     return () => document.removeEventListener("keydown", dismiss, true);
   }, [openPopover]);
-  const supportsInlineImageInput = Boolean(
-    selectedOperation?.fields.some(
-      (field) =>
-        field.target === "provider_options" &&
-        (field.key === "image" || field.key === "images") &&
-        field.input_type !== "file" &&
-        field.input_type !== "file_list",
-    ),
-  );
-  const activeSubjectReferenceFileIds =
-    currentGenerationKind === "image" && (currentImageVariant?.editOperation || supportsInlineImageInput)
-      ? subjectReferenceFileIds
-      : [];
-  const hasImageSourceAttachments =
-    imageSourceFiles.length > 0 ||
-    imageSourceReusedFileIds.length > 0 ||
-    activeSubjectReferenceFileIds.length > 0;
-  const currentImageResolutionLabel = currentImageVariant?.resolutionLabel ?? "1K";
-  const currentImageAsyncEnabled = currentImageVariant?.asyncEnabled ?? false;
+  const activeSubjectReferenceFileIds = currentGenerationKind === "image" && editOperation ? subjectReferenceFileIds : [];
+  const hasImageSourceAttachments = imageSourceFiles.length > 0 || imageSourceReusedFileIds.length > 0 || activeSubjectReferenceFileIds.length > 0;
   const resolutionValue = resolutionField ? values[fieldKey(resolutionField)] ?? "" : "";
   const orientationValue = orientationField ? values[fieldKey(orientationField)] ?? "" : "";
   const qualityValue = qualityField ? values[fieldKey(qualityField)] ?? "" : "";
@@ -696,185 +398,63 @@ export function CreatePage(props: Props) {
   const outputFormatValue = outputFormatField ? values[fieldKey(outputFormatField)] ?? "" : "";
   const durationValue = durationField ? values[fieldKey(durationField)] ?? "" : "";
   useEffect(() => {
-    if (backgroundValue !== "transparent" || outputFormatValue !== "jpeg" || !outputFormatField) {
-      return;
+    if (backgroundValue === "transparent" && outputFormatValue === "jpeg" && outputFormatField) {
+      const key = fieldKey(outputFormatField);
+      setValues((current) => ({ ...current, [key]: "png" }));
     }
-    const key = fieldKey(outputFormatField);
-    setValues((current) => ({ ...current, [key]: "png" }));
   }, [backgroundValue, outputFormatField, outputFormatValue]);
-  const durationChoices = useMemo(
-    () => (durationField ? durationOptionsFromField(durationField) : []),
-    [durationField],
-  );
-  const resolutionChoices = useMemo(
-    () => buildResolutionChoices(resolutionField, resolutionValue),
-    [resolutionField, resolutionValue],
-  );
-  const resolutionMeta = useMemo(
-    () => parseResolutionMeta(resolutionValue),
-    [resolutionValue],
-  );
-  const ratioChoices = useMemo(
-    () => Array.from(new Set(resolutionChoices.map((item) => item.ratio).filter(Boolean))),
-    [resolutionChoices],
-  );
-  const sizeChoices = useMemo(
-    () => Array.from(new Set(resolutionChoices.map((item) => item.size).filter(Boolean))),
-    [resolutionChoices],
-  );
-  const qualityChoices = useMemo(
-    () => (qualityField?.options ?? []).map((option) => option.value).filter(Boolean),
-    [qualityField?.options],
-  );
-  const orientationChoices = useMemo(
-    () => orientationField ? localizeDynamicField(orientationField, t).options : [],
-    [orientationField, t],
-  );
-  const hasQuickSize = useMemo(
-    () => Boolean((qualityField && qualityChoices.length) || sizeChoices.length),
-    [qualityChoices.length, qualityField, sizeChoices.length],
-  );
-  const hideVideoRatioSelector = useMemo(
-    () =>
-      currentGenerationKind === "video" &&
-      selectedProvider?.type === "tuzi_veo" &&
-      orientationChoices.length > 0,
-    [currentGenerationKind, orientationChoices.length, selectedProvider?.type],
-  );
-  const currentRatioDisplay = useMemo(() => {
-    if (!resolutionField) {
-      return "-";
-    }
-    if (resolutionMeta.ratio) {
-      return resolutionMeta.ratio;
-    }
-    if (resolutionValue) {
-      return resolutionValue;
-    }
-    return "-";
-  }, [resolutionField, resolutionMeta.ratio, resolutionValue]);
-  const currentSizeDisplay = useMemo(() => {
-    if (!hasQuickSize) {
-      return "-";
-    }
-    if (qualityField) {
-      if (!qualityValue) {
-        return "-";
-      }
-      const matched = localizeDynamicField(qualityField, t).options.find((option) => option.value === qualityValue);
-      return matched?.label || qualityValue;
-    }
-    if (!resolutionField) {
-      return "-";
-    }
-    if (resolutionMeta.size) {
-      return resolutionMeta.size;
-    }
-    return "-";
-  }, [hasQuickSize, qualityField, qualityValue, resolutionField, resolutionMeta.size, t]);
+  const durationChoices = useMemo(() => (durationField ? durationOptionsFromField(durationField) : []), [durationField]);
+  const resolutionChoices = useMemo(() => buildResolutionChoices(resolutionField, resolutionValue), [resolutionField, resolutionValue]);
+  const resolutionMeta = useMemo(() => parseResolutionMeta(resolutionValue), [resolutionValue]);
+  const ratioChoices = useMemo(() => Array.from(new Set(resolutionChoices.map((i) => i.ratio).filter(Boolean))), [resolutionChoices]);
+  const sizeChoices = useMemo(() => Array.from(new Set(resolutionChoices.map((i) => i.size).filter(Boolean))), [resolutionChoices]);
+  const qualityChoices = useMemo(() => (qualityField?.options ?? []).map((o) => o.value).filter(Boolean), [qualityField?.options]);
+  const orientationChoices = useMemo(() => (orientationField ? localizeDynamicField(orientationField, t).options : []), [orientationField, t]);
+  const hasQuickSize = Boolean((qualityField && qualityChoices.length) || sizeChoices.length);
+  const hideVideoRatioSelector = currentGenerationKind === "video" && selectedProvider?.type === "tuzi_veo" && orientationChoices.length > 0;
+  const currentRatioDisplay = !resolutionField ? "-" : (resolutionMeta.ratio || resolutionValue || "-");
+  const currentSizeDisplay = !hasQuickSize ? "-" : qualityField
+    ? (qualityValue ? localizeDynamicField(qualityField, t).options.find((o) => o.value === qualityValue)?.label || qualityValue : "-")
+    : (resolutionField && resolutionMeta.size ? resolutionMeta.size : "-");
   const promptValue = promptField ? values[fieldKey(promptField)] ?? "" : "";
-  const sharedImageSourceField = useMemo<ProviderOperationField>(
-    () => ({
-      key: SHARED_IMAGE_SOURCE_FIELD_KEY,
-      label: t("create.imageSourceField"),
-      target: "provider_options",
-      input_type: "file_list",
-      required: false,
-      default: null,
-      placeholder: null,
-      help_text: t("create.imageSourceHelp"),
-      min: null,
-      max: null,
-      step: null,
-      options: [],
-    }),
-    [t],
-  );
-  const composerMediaFields = useMemo(() => {
-    if (currentGenerationKind !== "image") {
-      return quickMediaFields;
+  const primaryVideoFileField = currentGenerationKind === "video" ? quickMediaFields[0] ?? null : null;
+  const canUploadInline = currentGenerationKind === "image" || Boolean(primaryVideoFileField);
+  const inlineMultiUpload = currentGenerationKind === "image" || primaryVideoFileField?.input_type === "file_list";
+  const attachmentPreviews = useMemo(() => {
+    type Item = { field?: ProviderOperationField; source: "local" | "reused"; index: number; file?: File; fileId?: string };
+    if (currentGenerationKind === "image") {
+      return [
+        ...imageSourceReusedFileIds.map<Item>((fileId, index) => ({ source: "reused", index, fileId })),
+        ...imageSourceFiles.map<Item>((file, index) => ({ source: "local", index, file })),
+      ];
     }
-    return [sharedImageSourceField];
-  }, [
-    currentGenerationKind,
-    quickMediaFields,
-    sharedImageSourceField,
-  ]);
-  const uiFiles = useMemo(() => {
-    if (currentGenerationKind !== "image") {
-      return files;
-    }
-    return {
-      ...files,
-      [fieldKey(sharedImageSourceField)]: imageSourceFiles,
-    };
-  }, [
-    currentGenerationKind,
-    files,
-    imageSourceFiles,
-    sharedImageSourceField,
-  ]);
-  const uiReusedFileIds = useMemo(() => {
-    if (currentGenerationKind !== "image") {
-      return reusedFileIds;
-    }
-    return {
-      ...reusedFileIds,
-      [fieldKey(sharedImageSourceField)]: Array.from(
-        new Set([...imageSourceReusedFileIds, ...activeSubjectReferenceFileIds]),
-      ),
-    };
-  }, [
-    currentGenerationKind,
-    imageSourceReusedFileIds,
-    reusedFileIds,
-    sharedImageSourceField,
-    activeSubjectReferenceFileIds,
-  ]);
-
-  // Primary file field for inline "+" button
-  const primaryFileField = composerMediaFields[0] ?? null;
-  // All inline file previews (from all quickMediaFields)
-  const inlineFilePreviews = useMemo(() => {
-    const items: Array<{ fieldKey: string; source: "local" | "reused"; index: number; file?: File; fileId?: string }> = [];
-    for (const field of composerMediaFields) {
+    const items: Item[] = [];
+    for (const field of quickMediaFields) {
       const key = fieldKey(field);
-      const reused = uiReusedFileIds[key] ?? [];
-      for (let i = 0; i < reused.length; i++) {
-        items.push({ fieldKey: key, source: "reused", index: i, fileId: reused[i] });
-      }
-      const local = uiFiles[key] ?? [];
-      for (let i = 0; i < local.length; i++) {
-        items.push({ fieldKey: key, source: "local", index: i, file: local[i] });
-      }
+      for (const [index, fileId] of (reusedFileIds[key] ?? []).entries()) items.push({ field, source: "reused", index, fileId });
+      for (const [index, file] of (files[key] ?? []).entries()) items.push({ field, source: "local", index, file });
     }
     return items;
-  }, [composerMediaFields, uiFiles, uiReusedFileIds]);
+  }, [currentGenerationKind, files, imageSourceFiles, imageSourceReusedFileIds, quickMediaFields, reusedFileIds]);
   const modelChipLabel = t(currentGenerationKind === "image" ? "create.quickImage" : "create.quickVideo");
   const formatChipLabel = useMemo(() => {
     const parts: string[] = [];
     if (!hideVideoRatioSelector && currentRatioDisplay && currentRatioDisplay !== "-") {
       parts.push(currentRatioDisplay);
     }
-    if (currentGenerationKind === "image") {
-      if (currentImageResolutionLabel) {
-        parts.push(currentImageResolutionLabel);
-      }
-    } else if (selectedProvider?.type === "tuzi_veo" && currentVideoVariant) {
-      parts.push(currentVideoVariant.resolutionLabel);
+    if (usesTierPicker) {
+      if (currentTierLabel) parts.push(currentTierLabel);
     } else if (currentSizeDisplay && currentSizeDisplay !== "-") {
       parts.push(currentSizeDisplay);
     }
     return parts.join(" · ") || t("create.quickFormat");
   }, [
-    currentGenerationKind,
-    currentImageResolutionLabel,
     currentRatioDisplay,
     currentSizeDisplay,
-    currentVideoVariant,
+    currentTierLabel,
     hideVideoRatioSelector,
-    selectedProvider?.type,
     t,
+    usesTierPicker,
   ]);
   const keyboardShortcutLabel = useMemo(() => {
     if (typeof navigator === "undefined") {
@@ -887,81 +467,17 @@ export function CreatePage(props: Props) {
     currentGenerationKind === "image" ? t("create.generateImage") : t("create.generateVideo");
 
   useEffect(() => {
-    if (
-      currentGenerationKind !== "image" ||
-      !currentImageFamily ||
-      !currentImageVariant ||
-      !hasImageSourceAttachments ||
-      !currentImageAsyncEnabled
-    ) {
-      return;
-    }
-    const nextVariant = pickImageFamilyVariant(currentImageFamily, {
-      resolutionKey: currentImageVariant.resolutionKey,
-      asyncEnabled: false,
-    });
-    if (!nextVariant || nextVariant.model.name === modelName) {
-      return;
-    }
-    setModelName(nextVariant.model.name);
-  }, [
-    currentGenerationKind,
-    currentImageAsyncEnabled,
-    currentImageFamily,
-    currentImageVariant,
-    hasImageSourceAttachments,
-    modelName,
-  ]);
+    if (currentGenerationKind !== "image" || !selectedModel) return;
+    const nextOperation = hasImageSourceAttachments && editOperation ? editOperation : generateOperation;
+    if (nextOperation && nextOperation.id !== operationId) setOperationId(nextOperation.id);
+  }, [currentGenerationKind, editOperation, generateOperation, hasImageSourceAttachments, operationId, selectedModel]);
 
   useEffect(() => {
-    if (currentGenerationKind !== "image" || !currentImageVariant) {
-      return;
-    }
-    const nextOperation =
-      hasImageSourceAttachments && currentImageVariant.editOperation
-        ? currentImageVariant.editOperation
-        : currentImageVariant.generateOperation;
-    if (!nextOperation || nextOperation.id === operationId) {
-      return;
-    }
-    setOperationId(nextOperation.id);
-  }, [
-    currentGenerationKind,
-    currentImageVariant,
-    hasImageSourceAttachments,
-    operationId,
-  ]);
-
-  useEffect(() => {
-    if (
-      currentGenerationKind !== "video" ||
-      selectedProvider?.type !== "tuzi_veo" ||
-      !currentVideoVariant ||
-      !resolutionField
-    ) {
-      return;
-    }
-    const expectedSize = currentVideoVariant.resolutionLabel;
-    if (currentSizeDisplay === expectedSize) {
-      return;
-    }
-    const nextResolution = pickResolutionValue(resolutionField, resolutionValue, { size: expectedSize });
-    if (!nextResolution || nextResolution === resolutionValue) {
-      return;
-    }
-    onFieldChanged(resolutionField, nextResolution);
-  }, [
-    currentGenerationKind,
-    currentSizeDisplay,
-    currentVideoVariant,
-    resolutionField,
-    resolutionValue,
-    selectedProvider?.type,
-  ]);
-
-  useEffect(() => {
-    persistLastSubmittedTaskId(lastSubmittedTaskId);
-  }, [lastSubmittedTaskId]);
+    if (currentGenerationKind !== "video" || selectedProvider?.type !== "tuzi_veo" || !currentTierLabel || !resolutionField) return;
+    if (currentSizeDisplay === currentTierLabel) return;
+    const nextResolution = pickResolutionValue(resolutionField, resolutionValue, { size: currentTierLabel });
+    if (nextResolution && nextResolution !== resolutionValue) onFieldChanged(resolutionField, nextResolution);
+  }, [currentGenerationKind, currentSizeDisplay, currentTierLabel, resolutionField, resolutionValue, selectedProvider?.type]);
 
   useEffect(() => {
     if (!providers.length || providerChoices.some((provider) => provider.id === providerId)) {
@@ -979,26 +495,12 @@ export function CreatePage(props: Props) {
       setCurrentGenerationKind(defaultKind);
       return;
     }
-    const defaultModel =
-      defaultProvider.models.find((model) => model.is_default) ??
-      defaultProvider.models[0] ??
-      null;
-    const defaultOperation =
-      defaultModel?.operations.find((operation) => operation.is_default) ??
-      defaultModel?.operations[0] ??
-      null;
+    const defaultModel = defaultProvider.models.find((m) => m.is_default) ?? defaultProvider.models[0] ?? null;
+    const defaultOperation = pickDefaultOperation(defaultModel);
     setProviderId(defaultProvider.id);
     setModelName(defaultModel?.name ?? "");
     setOperationId(defaultOperation?.id ?? "");
-  }, [
-    currentGenerationKind,
-    providerId,
-    providerChoices,
-    providers,
-    sceneId,
-    settings.defaultImageProvider,
-    settings.defaultVideoProvider,
-  ]);
+  }, [currentGenerationKind, providerId, providerChoices, providers, sceneId, settings.defaultImageProvider, settings.defaultVideoProvider]);
 
   useEffect(() => {
     const pending = settings.pendingReuseDraft;
@@ -1023,87 +525,37 @@ export function CreatePage(props: Props) {
       settings.setPendingReuseDraft({ ...pending, provider: pendingProvider.id, model: pendingModel.name });
       return;
     }
-    if (pendingModel && modelName !== pendingModel.name) {
-      setModelName(pendingModel.name);
-    }
-    if (operationId !== pending.operation) {
-      setOperationId(pending.operation);
-    }
+    if (pendingModel && modelName !== pendingModel.name) setModelName(pendingModel.name);
+    if (operationId !== pending.operation) setOperationId(pending.operation);
     if (sceneId !== (pending.sceneId ?? "")) setSceneId(pending.sceneId ?? "");
-  }, [
-    currentGenerationKind,
-    modelName,
-    operationId,
-    providerId,
-    providers,
-    settings.pendingReuseDraft,
-  ]);
+  }, [currentGenerationKind, modelName, operationId, providerId, providers, settings.pendingReuseDraft]);
 
   useEffect(() => {
     if (!composerDraft.ready) return;
     const params = new URLSearchParams(location.search);
     const subjectId = params.get("subjectId")?.trim() ?? "";
-    if (!subjectId) {
+    if (subjectId && subjectsQuery.data?.some((i) => i.subject_id === subjectId)) {
+      setSelectedSubjectIds([subjectId]);
+      if (currentGenerationKind !== "image") setCurrentGenerationKind("image");
       return;
     }
-    const subject = subjectsQuery.data?.find((item) => item.subject_id === subjectId);
-    if (!subject) {
-      return;
+    const useSubjectId = params.get("useSubject")?.trim() ?? "";
+    if (useSubjectId && subjectsQuery.data?.some((i) => i.subject_id === useSubjectId)) {
+      setSelectedSubjectIds((ids) => (ids.includes(useSubjectId) ? ids : [...ids, useSubjectId]));
+      navigate("/create", { replace: true });
     }
-    setSelectedSubjectIds([subjectId]);
-    if (currentGenerationKind !== "image") {
-      setCurrentGenerationKind("image");
-      return;
-    }
-  }, [
-    composerDraft.ready,
-    currentGenerationKind,
-    location.search,
-    subjectsQuery.data,
-  ]);
+  }, [composerDraft.ready, currentGenerationKind, location.search, navigate, subjectsQuery.data]);
 
   useEffect(() => {
-    if (!composerDraft.ready) return;
-    const params = new URLSearchParams(location.search);
-    const subjectId = params.get("useSubject")?.trim() ?? "";
-    if (!subjectId || !subjectsQuery.data?.some((item) => item.subject_id === subjectId)) {
-      return;
-    }
-    setSelectedSubjectIds((ids) => (ids.includes(subjectId) ? ids : [...ids, subjectId]));
-    navigate("/create", { replace: true });
-  }, [composerDraft.ready, location.search, navigate, subjectsQuery.data]);
-
-  useEffect(() => {
-    if (!selectedProvider) {
-      return;
-    }
-    if (selectedProvider.models.some((model) => model.name === modelName)) {
-      return;
-    }
-    const nextModel =
-      selectedProvider.models.find((model) => model.is_default) ??
-      selectedProvider.models[0] ??
-      null;
-    const nextOperation =
-      nextModel?.operations.find((operation) => operation.is_default) ??
-      nextModel?.operations[0] ??
-      null;
+    if (!selectedProvider || selectedProvider.models.some((m) => m.name === modelName)) return;
+    const nextModel = selectedProvider.models.find((m) => m.is_default) ?? selectedProvider.models[0] ?? null;
     setModelName(nextModel?.name ?? "");
-    setOperationId(nextOperation?.id ?? "");
+    setOperationId(pickDefaultOperation(nextModel)?.id ?? "");
   }, [composerDraft.ready, modelName, selectedProvider]);
 
   useEffect(() => {
-    if (!selectedModel) {
-      return;
-    }
-    if (selectedModel.operations.some((operation) => operation.id === operationId)) {
-      return;
-    }
-    const nextOperation =
-      selectedModel.operations.find((operation) => operation.is_default) ??
-      selectedModel.operations[0] ??
-      null;
-    setOperationId(nextOperation?.id ?? "");
+    if (!selectedModel || selectedModel.operations.some((op) => op.id === operationId)) return;
+    setOperationId(pickDefaultOperation(selectedModel)?.id ?? "");
   }, [operationId, selectedModel]);
 
   useEffect(() => {
@@ -1196,81 +648,27 @@ export function CreatePage(props: Props) {
       setImageSourceFiles([]);
       setImageSourceReusedFileIds(pendingImageSourceFileIds);
     }
-  }, [
-    composerDraft.ready,
-    composerDraft.scope,
-    currentGenerationKind,
-    location.search,
-    modelName,
-    navigate,
-    providerId,
-    selectedOperation,
-    settings.defaultDurationSec,
-    settings.defaultQuality,
-    settings.defaultRatio,
-    settings.historyRetentionDays,
-    settings.pendingReuseDraft,
-    settings.providerDefaults,
-    settings.setPendingReuseDraft,
-    subjectsQuery.data,
-  ]);
+  }, [composerDraft.ready, composerDraft.scope, currentGenerationKind, location.search, modelName, navigate, providerId, selectedOperation, settings.defaultDurationSec, settings.defaultQuality, settings.defaultRatio, settings.historyRetentionDays, settings.pendingReuseDraft, settings.providerDefaults, settings.setPendingReuseDraft, subjectsQuery.data]);
 
   useEffect(() => {
-    if (!settings.savePromptHistory) {
-      localStorage.removeItem(RECENT_PROMPTS_KEY);
-      return;
-    }
-    pruneRecentPrompts(settings.historyRetentionDays);
-  }, [settings.historyRetentionDays, settings.savePromptHistory]);
+    if (!settings.savePromptHistory) localStorage.removeItem(RECENT_PROMPTS_KEY);
+  }, [settings.savePromptHistory]);
 
   useEffect(() => {
-    if (!selectedProvider || !selectedModel || !selectedOperation || !composerDraft.ready) {
+    if (!selectedProvider || !selectedModel || !selectedOperation || !composerDraft.ready) return;
+    const nextDefaults = captureProviderDefaultsFromValues(settings, providerId, selectedOperation, values);
+    const isImg = isImageProviderType(selectedProvider.type);
+    const cur = settings.providerDefaults[providerId];
+    if ((isImg ? providerId === settings.defaultImageProvider : providerId === settings.defaultVideoProvider)
+      && cur?.defaultRatio === nextDefaults.defaultRatio && cur?.defaultDurationSec === nextDefaults.defaultDurationSec
+      && cur?.defaultQuality === nextDefaults.defaultQuality && cur?.defaultOutputFormat === nextDefaults.defaultOutputFormat) {
       return;
     }
-    const nextProviderDefaults = captureProviderDefaultsFromValues(
-      settings,
-      providerId,
-      selectedOperation,
-      values,
-    );
-    const nextSettings: Partial<AppSettingsState> = {
-      providerDefaults: {
-        ...settings.providerDefaults,
-        [providerId]: nextProviderDefaults,
-      },
-    };
-    if (isImageProviderType(selectedProvider.type)) {
-      nextSettings.defaultImageProvider = providerId;
-    } else {
-      nextSettings.defaultVideoProvider = providerId;
-    }
-    const currentDefaults = settings.providerDefaults[providerId];
-    const providerUnchanged =
-      nextSettings.defaultImageProvider === undefined ||
-      nextSettings.defaultImageProvider === settings.defaultImageProvider;
-    const videoProviderUnchanged =
-      nextSettings.defaultVideoProvider === undefined ||
-      nextSettings.defaultVideoProvider === settings.defaultVideoProvider;
-    const defaultsUnchanged =
-      currentDefaults?.defaultRatio === nextProviderDefaults.defaultRatio &&
-      currentDefaults?.defaultDurationSec === nextProviderDefaults.defaultDurationSec &&
-      currentDefaults?.defaultQuality === nextProviderDefaults.defaultQuality &&
-      currentDefaults?.defaultOutputFormat === nextProviderDefaults.defaultOutputFormat;
-    if (providerUnchanged && videoProviderUnchanged && defaultsUnchanged) {
-      return;
-    }
-    settings.setSettings(nextSettings);
-  }, [
-    composerDraft.ready,
-    modelName,
-    operationId,
-    providerId,
-    selectedModel,
-    selectedOperation,
-    selectedProvider,
-    settings,
-    values,
-  ]);
+    settings.setSettings({
+      providerDefaults: { ...settings.providerDefaults, [providerId]: nextDefaults },
+      ...(isImg ? { defaultImageProvider: providerId } : { defaultVideoProvider: providerId }),
+    });
+  }, [composerDraft.ready, modelName, operationId, providerId, selectedModel, selectedOperation, selectedProvider, settings, values]);
 
   const submitMutation = useMutation({
     mutationFn: async (_submission: { scope: string; revision: number; prompt: string; navigationRevision: number }) => {
@@ -1294,137 +692,56 @@ export function CreatePage(props: Props) {
       };
       const requestPayload = payload as unknown as Record<string, unknown>;
 
+      const assignTarget = (field: ProviderOperationField, value: unknown) => {
+        if (field.target === "request") requestPayload[field.key] = value;
+        else payload.provider_options[field.key] = value;
+      };
       for (const field of selectedOperation.fields) {
         if (!isComposerField(field.target, field.key)) continue;
-        if (field.key === "end_frame_file_id" &&
-          !files["provider_options:start_frame_file_id"]?.length &&
-          !reusedFileIds["provider_options:start_frame_file_id"]?.length) continue;
+        if (field.key === "end_frame_file_id" && !files["provider_options:start_frame_file_id"]?.length && !reusedFileIds["provider_options:start_frame_file_id"]?.length) continue;
         const key = fieldKey(field);
         if (field.input_type === "file" || field.input_type === "file_list") {
-          const {
-            selectedFiles,
-            reusableIds,
-          } = resolveSubmitFileState(
-            field,
-            {
-              files,
-              reusedFileIds,
-            },
-            currentGenerationKind === "image"
-              ? {
-                  sourceFiles: imageSourceFiles,
-                  sourceReusedFileIds: Array.from(
-                    new Set([
-                      ...imageSourceReusedFileIds,
-                      ...activeSubjectReferenceFileIds,
-                    ]),
-                  ),
-                }
-              : null,
-          );
-          if (!selectedFiles.length) {
-            if (reusableIds.length) {
-              const reusableValue =
-                field.input_type === "file" ? (reusableIds[0] ?? null) : reusableIds;
-              if (field.target === "request") {
-                requestPayload[field.key] = reusableValue;
-              } else {
-                payload.provider_options[field.key] = reusableValue;
-              }
-              continue;
-            }
-            if (field.required) {
-              throw new Error(t("create.errorMissingRequiredFile", { label: localizeDynamicField(field, t).label }));
-            }
+          const isSharedImage = currentGenerationKind === "image" && (field.key === "image_file_ids" || field.key === "input_reference_file_ids");
+          const selectedFiles = isSharedImage ? imageSourceFiles : files[key] ?? [];
+          const reusableIds = isSharedImage ? Array.from(new Set([...imageSourceReusedFileIds, ...activeSubjectReferenceFileIds])) : reusedFileIds[key] ?? [];
+          if (!selectedFiles.length && !reusableIds.length) {
+            if (field.required) throw new Error(t("create.errorMissingRequiredFile", { label: localizeDynamicField(field, t).label }));
             continue;
           }
           const uploadedIds: string[] = [];
-          for (let index = 0; index < selectedFiles.length; index += 1) {
-            if (_submission.navigationRevision === openSessionRequestRef.current
-              && composerDraft.isCurrent(_submission.scope, _submission.revision)) setHint(
-              t("create.hintUploading", {
-                index: index + 1,
-                total: selectedFiles.length,
-              }),
-              "pending",
-            );
-            const uploaded = await uploadFile(selectedFiles[index], settings.gatewayToken);
-            uploadedIds.push(uploaded.file_id);
+          for (let i = 0; i < selectedFiles.length; i += 1) {
+            if (_submission.navigationRevision === openSessionRequestRef.current && composerDraft.isCurrent(_submission.scope, _submission.revision)) {
+              setHint(t("create.hintUploading", { index: i + 1, total: selectedFiles.length }), "pending");
+            }
+            uploadedIds.push((await uploadFile(selectedFiles[i], settings.gatewayToken)).file_id);
           }
-          const uploadedValue =
-            field.input_type === "file"
-              ? (uploadedIds[0] ?? null)
-              : Array.from(new Set([...reusableIds, ...uploadedIds]));
-          if (field.target === "request") {
-            requestPayload[field.key] = uploadedValue;
-          } else {
-            payload.provider_options[field.key] = uploadedValue;
-          }
+          const merged = selectedFiles.length ? Array.from(new Set([...reusableIds, ...uploadedIds])) : reusableIds;
+          assignTarget(field, field.input_type === "file" ? (merged[0] ?? null) : merged);
           continue;
         }
-
-        const raw = values[key] ?? "";
         const inputField = localizeDynamicField(field, t);
-        const parsed = parseFieldValue(inputField, raw, {
+        const parsed = parseFieldValue(inputField, values[key] ?? "", {
           numberRequired: (label) => t("error.numberRequired", { label }),
           numberRange: (label, min, max, step) => t("error.numberRange", { label, min: min ?? "—", max: max ?? "—", step: step ?? "—" }),
           invalidJson: (label) => t("error.invalidJson", { label }),
         });
-        if (field.required && isFieldEmpty(parsed, field)) {
-          throw new Error(t("create.errorRequired", { label: inputField.label }));
-        }
-        if (!field.required && isFieldEmpty(parsed, field)) {
+        if (isFieldEmpty(parsed, field)) {
+          if (field.required) throw new Error(t("create.errorRequired", { label: inputField.label }));
           continue;
         }
-        if (field.target === "request") {
-          requestPayload[field.key] = parsed;
-        } else {
-          payload.provider_options[field.key] = parsed;
-        }
+        assignTarget(field, parsed);
       }
-      const sourceFileIds = Array.from(
-        new Set([
-          ...imageSourceReusedFileIds,
-          ...activeSubjectReferenceFileIds,
-        ]),
-      );
       const operationHasFileSource = selectedOperation.fields.some(
         (field) =>
           (field.key === "image_file_ids" || field.key === "input_reference_file_ids") &&
           (field.input_type === "file" || field.input_type === "file_list"),
       );
-      if (
-        currentGenerationKind === "image" &&
-        !operationHasFileSource &&
-        (imageSourceFiles.length > 0 || sourceFileIds.length > 0)
-      ) {
-        const inlineImageField = selectedOperation.fields.find(
-          (field) =>
-            field.target === "provider_options" &&
-            (field.key === "image" || field.key === "images") &&
-            field.input_type !== "file" &&
-            field.input_type !== "file_list",
+      if (currentGenerationKind === "image" && !operationHasFileSource && versionEditBasePrompt !== null) {
+        throw new Error(
+          locale === "zh-CN"
+            ? "当前模型不支持带入上一版图片，请切换到支持图片编辑或参考图的模型。"
+            : "This model cannot use the previous image. Choose a model with edit or image-reference support.",
         );
-        if (!inlineImageField) {
-          if (versionEditBasePrompt !== null) {
-            throw new Error(
-              locale === "zh-CN"
-                ? "当前模型不支持带入上一版图片，请切换到支持图片编辑或参考图的模型。"
-                : "This model cannot use the previous image. Choose a model with edit or image-reference support.",
-            );
-          }
-        } else {
-          const localDataUrls = await Promise.all(imageSourceFiles.map(blobToDataUrl));
-          const reusedDataUrls = await Promise.all(
-            sourceFileIds.map(async (fileId) => {
-              const { blob } = await fetchUploadedFileBinary(fileId, settings.gatewayToken);
-              return blobToDataUrl(blob);
-            }),
-          );
-          const imageInputs = [...localDataUrls, ...reusedDataUrls];
-          payload.provider_options[inlineImageField.key] =
-            imageInputs.length === 1 ? imageInputs[0] : imageInputs;
-        }
       }
       if (versionEditBasePrompt !== null) {
         const instruction = modificationInstruction.trim();
@@ -1469,27 +786,9 @@ export function CreatePage(props: Props) {
         setOpenPopover(null);
         setShowAdvanced(false);
         setHint("");
-        setLastSubmittedTaskId(response.task_id);
         requestAnimationFrame(autoResizeTextarea);
       }
-      if (settings.savePromptHistory && promptField) {
-        const promptValue = submission.prompt.trim();
-        if (promptValue) {
-          appendRecentPrompt({
-            text: promptValue,
-            provider: providerId,
-            model: modelName,
-            operation: selectedOperation?.id ?? operationId,
-          }, {
-            retentionDays: settings.historyRetentionDays,
-          });
-        }
-      }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["tasks", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: ["scenes", settings.gatewayToken] }),
-        queryClient.invalidateQueries({ queryKey: ["scene", settings.gatewayToken, response.scene_id] }),
-      ]);
+      await invalidateSessionQueries(response.scene_id);
     },
     onError: (error: Error, submission) => {
       if (submission.navigationRevision === openSessionRequestRef.current
@@ -1500,23 +799,11 @@ export function CreatePage(props: Props) {
   });
 
   const onFileFieldChanged = (field: ProviderOperationField, nextFiles: File[]) => {
-    if (field.key === SHARED_IMAGE_SOURCE_FIELD_KEY) {
-      if (nextFiles.length && versionEditBasePrompt !== null) {
-        setImageSourceReusedFileIds([]);
-        setVersionEditBasePrompt(null);
-        setValues((current) => ({ ...current, "request:prompt": modificationInstruction }));
-        setModificationInstruction("");
-      }
-      setImageSourceFiles(nextFiles);
-      return;
-    }
     const key = fieldKey(field);
     setFiles((current) => ({ ...current, [key]: nextFiles }));
     if (field.input_type === "file") {
       setReusedFileIds((current) => {
-        if (!current[key]) {
-          return current;
-        }
+        if (!current[key]) return current;
         const next = { ...current };
         delete next[key];
         return next;
@@ -1525,17 +812,10 @@ export function CreatePage(props: Props) {
   };
 
   const onReusedFileIdsChanged = (field: ProviderOperationField, nextFileIds: string[]) => {
-    if (field.key === SHARED_IMAGE_SOURCE_FIELD_KEY) {
-      setImageSourceReusedFileIds(nextFileIds);
-      if (!nextFileIds.length && versionEditBasePrompt !== null) removeVersionEditBasePrompt();
-      return;
-    }
     const key = fieldKey(field);
     setReusedFileIds((current) => {
       if (!nextFileIds.length) {
-        if (!current[key]) {
-          return current;
-        }
+        if (!current[key]) return current;
         const next = { ...current };
         delete next[key];
         return next;
@@ -1629,34 +909,46 @@ export function CreatePage(props: Props) {
       window.visualViewport?.removeEventListener("resize", resize);
     };
   }, []);
-  const removeInlineFile = (item: typeof inlineFilePreviews[number]) => {
-    const key = item.fieldKey;
+  const removeInlineFile = (item: typeof attachmentPreviews[number]) => {
+    if (!item.field) {
+      if (item.source === "reused" && item.fileId) {
+        const next = imageSourceReusedFileIds.filter((id) => id !== item.fileId);
+        setImageSourceReusedFileIds(next);
+        if (!next.length && versionEditBasePrompt !== null) removeVersionEditBasePrompt();
+      } else {
+        setImageSourceFiles(imageSourceFiles.filter((_, i) => i !== item.index));
+      }
+      return;
+    }
+    const key = fieldKey(item.field);
     if (item.source === "reused" && item.fileId) {
-      const current = uiReusedFileIds[key] ?? [];
-      const next = current.filter((id) => id !== item.fileId);
-      const field = composerMediaFields.find((f) => fieldKey(f) === key);
-      if (field) onReusedFileIdsChanged(field, next);
+      onReusedFileIdsChanged(item.field, (reusedFileIds[key] ?? []).filter((id) => id !== item.fileId));
     } else if (item.source === "local") {
-      const current = uiFiles[key] ?? [];
-      const next = current.filter((_, i) => i !== item.index);
-      const field = composerMediaFields.find((f) => fieldKey(f) === key);
-      if (field) onFileFieldChanged(field, next);
+      onFileFieldChanged(item.field, (files[key] ?? []).filter((_, i) => i !== item.index));
     }
   };
   const handleInlineFilePick = (event: React.ChangeEvent<HTMLInputElement>) => {
-    if (!primaryFileField) return;
     const picked = Array.from(event.target.files ?? []);
     event.currentTarget.value = "";
-    if (picked.some((file) => !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size === 0 || file.size > maxUploadBytes)) {
+    if (!canUploadInline || !picked.length) return;
+    if (!isValidImageBatch(picked, maxUploadBytes)) {
       setHint(t("create.uploadInvalid", { help: uploadHelp }));
       return;
     }
-    if (!picked.length) return;
-    const key = fieldKey(primaryFileField);
-    const isMulti = primaryFileField.input_type === "file_list";
-    const current = uiFiles[key] ?? [];
-    const next = isMulti ? [...current, ...picked] : [picked[0]];
-    onFileFieldChanged(primaryFileField, next);
+    if (currentGenerationKind === "image") {
+      if (versionEditBasePrompt !== null) {
+        setImageSourceReusedFileIds([]);
+        setVersionEditBasePrompt(null);
+        setValues((current) => ({ ...current, "request:prompt": modificationInstruction }));
+        setModificationInstruction("");
+      }
+      setImageSourceFiles([...imageSourceFiles, ...picked]);
+      return;
+    }
+    if (!primaryVideoFileField) return;
+    const key = fieldKey(primaryVideoFileField);
+    const current = files[key] ?? [];
+    onFileFieldChanged(primaryVideoFileField, primaryVideoFileField.input_type === "file_list" ? [...current, ...picked] : [picked[0]]);
   };
   const onGenerationKindChanged = (nextKind: "image" | "video") => {
     if (nextKind === currentGenerationKind) {
@@ -1671,58 +963,17 @@ export function CreatePage(props: Props) {
     }
     setProviderId(nextProvider.id);
   };
-  const selectImageVariant = (
-    familyId: string,
-    options?: { resolutionLabel?: string; asyncEnabled?: boolean },
-  ) => {
-    const family = imageModelFamilies.find((item) => item.id === familyId);
-    if (!family) {
-      return;
-    }
-    const nextVariant = pickImageFamilyVariant(family, {
-      resolutionKey: resolutionLabelToKey(options?.resolutionLabel ?? currentImageResolutionLabel),
-      asyncEnabled: options?.asyncEnabled ?? currentImageAsyncEnabled,
-    });
-    if (!nextVariant) {
-      return;
-    }
-    if (providerId !== nextVariant.provider.id) {
-      setProviderId(nextVariant.provider.id);
-    }
-    if (modelName !== nextVariant.model.name) {
-      setModelName(nextVariant.model.name);
-    }
-  };
-  const selectVideoVariant = (
-    familyId: string,
-    options?: { resolutionLabel?: string },
-  ) => {
-    const family = videoModelFamilies.find((item) => item.id === familyId);
-    if (!family) {
-      return;
-    }
-    const nextVariant = pickVideoFamilyVariant(family, {
-      resolutionKey: videoResolutionLabelToKey(
-        options?.resolutionLabel ?? currentVideoVariant?.resolutionLabel ?? "720P",
-      ),
-    });
-    if (!nextVariant) {
-      return;
-    }
-    if (providerId !== nextVariant.provider.id) {
-      setProviderId(nextVariant.provider.id);
-    }
-    if (modelName !== nextVariant.model.name) {
-      setModelName(nextVariant.model.name);
-    }
-    if (nextVariant.operation && operationId !== nextVariant.operation.id) {
-      setOperationId(nextVariant.operation.id);
-    }
-    if (resolutionField) {
-      const targetSize = nextVariant.resolutionLabel;
-      const nextResolution = pickResolutionValue(resolutionField, resolutionValue, { size: targetSize });
-      if (nextResolution && nextResolution !== resolutionValue) {
-        onFieldChanged(resolutionField, nextResolution);
+  const selectModelTier = (tierLabel: string) => {
+    if (!selectedProvider) return;
+    const nextModel = selectedProvider.models.find((m) => getModelTierLabel(m, currentGenerationKind) === tierLabel);
+    if (!nextModel) return;
+    if (modelName !== nextModel.name) setModelName(nextModel.name);
+    if (currentGenerationKind === "video") {
+      const nextOp = nextModel.operations.find((op) => op.is_default) ?? nextModel.operations[0] ?? null;
+      if (nextOp && operationId !== nextOp.id) setOperationId(nextOp.id);
+      if (selectedProvider.type === "tuzi_veo" && resolutionField) {
+        const nextResolution = pickResolutionValue(resolutionField, resolutionValue, { size: tierLabel });
+        if (nextResolution && nextResolution !== resolutionValue) onFieldChanged(resolutionField, nextResolution);
       }
     }
   };
@@ -1758,8 +1009,8 @@ export function CreatePage(props: Props) {
     onFieldChanged(resolutionField, nextResolution);
   };
   const onSizeChanged = (nextSize: string) => {
-    if (currentGenerationKind === "video" && selectedProvider?.type === "tuzi_veo" && currentVideoFamily) {
-      selectVideoVariant(currentVideoFamily.id, { resolutionLabel: nextSize });
+    if (currentGenerationKind === "video" && selectedProvider?.type === "tuzi_veo") {
+      selectModelTier(nextSize);
       return;
     }
     if (qualityField) {
@@ -1776,46 +1027,29 @@ export function CreatePage(props: Props) {
     onFieldChanged(resolutionField, nextResolution);
   };
   const statusLabel = (task: VideoTaskDetail): string => {
+    const map: Record<string, string> = {
+      running: "create.feedbackRunning", succeeded: "create.feedbackSucceeded",
+      failed: "create.feedbackFailed", canceled: "create.feedbackCanceled",
+    };
     if (task.status === "queued") {
-      if (task.queue_position != null && task.queue_position > 0) {
-        return t("create.feedbackQueuedWithPosition", { position: task.queue_position });
-      }
-      return t("create.feedbackQueued");
+      return task.queue_position && task.queue_position > 0
+        ? t("create.feedbackQueuedWithPosition", { position: task.queue_position })
+        : t("create.feedbackQueued");
     }
-    if (task.status === "running") {
-      return t("create.feedbackRunning");
-    }
-    if (task.status === "succeeded") {
-      return t("create.feedbackSucceeded");
-    }
-    if (task.status === "failed") {
-      return t("create.feedbackFailed");
-    }
-    if (task.status === "canceled") {
-      return t("create.feedbackCanceled");
-    }
-    return task.status;
+    return map[task.status] ? t(map[task.status]) : task.status;
   };
-  const orderedSessions = [...(scenesQuery.data ?? [])].sort(
-    (left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at),
-  );
+  const orderedSessions = [...(scenesQuery.data ?? [])].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
   const selectedSession = orderedSessions.find((session) => session.scene_id === sceneId) ?? null;
-  const startNewSession = () => {
+  const openSessionRoute = (targetUrl: string, resetKind = false) => {
     openSessionRequestRef.current += 1;
     settings.setPendingReuseDraft(null);
     settings.setPendingReuseLoading(false);
-    clearHint();
-    setCurrentGenerationKind("image");
+    if (resetKind) { clearHint(); setCurrentGenerationKind("image"); }
     setHistoryOpen(false);
-    navigate("/create", { state: null });
+    navigate(targetUrl, { state: null });
   };
-  const openSession = (sessionId: string) => {
-    openSessionRequestRef.current += 1;
-    settings.setPendingReuseDraft(null);
-    settings.setPendingReuseLoading(false);
-    setHistoryOpen(false);
-    navigate(`/create?sceneId=${encodeURIComponent(sessionId)}`, { state: null });
-  };
+  const startNewSession = () => openSessionRoute("/create", true);
+  const openSession = (sessionId: string) => openSessionRoute(`/create?sceneId=${encodeURIComponent(sessionId)}`);
   const conversationVersions = useMemo(
     () =>
       [...(activeSessionQuery.data?.generations ?? [])]
@@ -1919,10 +1153,9 @@ export function CreatePage(props: Props) {
         </nav>
         <div className="session-sidebar-divider" />
         <div className="session-sidebar-section-title">{t("create.sessions.title")}</div>
-        {scenesQuery.isError || scenesQuery.fetchStatus === "paused" ? <div className="session-sidebar-empty" role="alert">
-          <p className="break-words">{scenesQuery.error?.message ?? t("create.sessions.offline")}</p>
-          <button type="button" className="btn-secondary" onClick={() => void scenesQuery.refetch()}>{t("create.failure.retry")}</button>
-        </div> : null}
+        {scenesQuery.isError || scenesQuery.fetchStatus === "paused" ? (
+          <RetryAlert className="session-sidebar-empty" message={scenesQuery.error?.message ?? t("create.sessions.offline")} retryLabel={t("create.failure.retry")} onRetry={() => void scenesQuery.refetch()} />
+        ) : null}
         {scenesQuery.isPending ? (
           scenesQuery.fetchStatus === "paused" ? null : <p className="session-sidebar-empty" role="status">{t("common.loading")}</p>
         ) : orderedSessions.length === 0 && !scenesQuery.isError ? (
@@ -1983,33 +1216,21 @@ export function CreatePage(props: Props) {
         {topBar}
         {historyDrawer}
         <div className="create-stage">
-          {catalogError ? <div className="card flex max-w-full flex-wrap items-center gap-3" role="alert">
-            <span className="min-w-0 break-words">{catalogError}</span>
-            <button type="button" className="btn-secondary" onClick={onRetryCatalog}>{t("create.failure.retry")}</button>
-          </div> : <p className="text-sm text-[var(--c-text-secondary)]">{t("create.noAvailable")}</p>}
+          {catalogError ? <RetryAlert className="card flex max-w-full flex-wrap items-center gap-3" message={catalogError} retryLabel={t("create.failure.retry")} onRetry={onRetryCatalog} /> : <p className="text-sm text-[var(--c-text-secondary)]">{t("create.noAvailable")}</p>}
         </div>
       </div>
     );
   }
 
   const hasQuickParams = Boolean(
-    (resolutionField && (ratioChoices.length > 0 || resolutionValue)) || hasQuickSize ||
+    (resolutionField && (ratioChoices.length > 0 || resolutionValue)) ||
+    (usesTierPicker ? tierChoices.length > 0 : hasQuickSize) ||
     (orientationField && orientationChoices.length > 0) ||
     (durationField && durationChoices.length > 0),
   );
-  const subjectReferenceIdSet = new Set(activeSubjectReferenceFileIds);
-  const attachmentPreviews = inlineFilePreviews.filter(
-    (item) =>
-      !(
-        item.source === "reused" &&
-        item.fieldKey === fieldKey(sharedImageSourceField) &&
-        item.fileId &&
-        subjectReferenceIdSet.has(item.fileId)
-      ),
-  );
   const subjectReferencesSupported =
     currentGenerationKind === "image" &&
-    Boolean(currentImageVariant?.editOperation || supportsInlineImageInput);
+    Boolean(editOperation);
   const toggleSubject = (subjectId: string) => {
     setSelectedSubjectIds((ids) =>
       ids.includes(subjectId) ? ids.filter((id) => id !== subjectId) : [...ids, subjectId],
@@ -2035,10 +1256,7 @@ export function CreatePage(props: Props) {
             }
           }}
         >
-          {sessionUnavailable ? <div className="card flex flex-wrap items-center gap-3" role="alert">
-            <span className="min-w-0 break-words">{activeSessionQuery.error?.message ?? t("create.sessions.offline")}</span>
-            <button type="button" className="btn-secondary" onClick={() => void activeSessionQuery.refetch()}>{t("create.failure.retry")}</button>
-          </div> : null}
+          {sessionUnavailable ? <RetryAlert className="card flex flex-wrap items-center gap-3" message={activeSessionQuery.error?.message ?? t("create.sessions.offline")} retryLabel={t("create.failure.retry")} onRetry={() => void activeSessionQuery.refetch()} /> : null}
           {activeSessionQuery.isPending && !sessionUnavailable ? (
             <div role="status" aria-label={t("common.loading")} className="session-transcript-loading">
               <span className="mb-4 flex items-center gap-2"><CircleNotch size={16} className="animate-spin" aria-hidden="true" />{t("common.loading")}</span>
@@ -2214,12 +1432,12 @@ export function CreatePage(props: Props) {
         ) : null}
 
         <div className="composer-card">
-          {primaryFileField ? (
+          {canUploadInline ? (
             <input
               ref={inlineFileInputRef}
               type="file"
               accept="image/jpeg,image/png,image/webp"
-              multiple={primaryFileField.input_type === "file_list"}
+              multiple={inlineMultiUpload}
               className="hidden"
               onChange={handleInlineFilePick}
             />
@@ -2238,65 +1456,52 @@ export function CreatePage(props: Props) {
                   />
                 ))}
                 {attachmentPreviews.map((item) => (
-                  <InlineThumb
-                    key={`${item.fieldKey}_${item.source}_${item.index}`}
-                    item={item}
+                  <AttachmentChip
+                    key={`${item.field ? fieldKey(item.field) : "img"}_${item.source}_${item.index}`}
+                    file={item.file}
+                    fileId={item.fileId}
+                    token={settings.gatewayToken}
+                    previewLabel={t("create.previewRef")}
                     removeLabel={t("create.removeRef")}
+                    closeLabel={t("common.close")}
                     onRemove={() => removeInlineFile(item)}
                   />
                 ))}
               </div>
             ) : null}
 
-            {promptField && versionEditBasePrompt !== null ? (
+            {promptField ? (
               <>
-                <div className="composer-base-prompt">
-                  <div className="composer-base-prompt__content">
-                    <span className="text-[var(--c-text-tertiary)]">
-                      {locale === "zh-CN" ? "原始场景（保留）：" : "Original scene (preserved): "}
-                    </span>
-                    <span className="line-clamp-2 whitespace-pre-wrap">{versionEditBasePrompt}</span>
+                {versionEditBasePrompt !== null ? (
+                  <div className="composer-base-prompt">
+                    <div className="composer-base-prompt__content">
+                      <span className="text-[var(--c-text-tertiary)]">
+                        {locale === "zh-CN" ? "原始场景（保留）：" : "Original scene (preserved): "}
+                      </span>
+                      <span className="line-clamp-2 whitespace-pre-wrap">{versionEditBasePrompt}</span>
+                    </div>
+                    <button type="button" className="composer-base-prompt-remove" aria-label={t("create.removeRef")}
+                      title={t("create.removeRef")} onClick={removeVersionEditBasePrompt}>
+                      <X size={12} weight="regular" />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="composer-base-prompt-remove"
-                    aria-label={t("create.removeRef")}
-                    title={t("create.removeRef")}
-                    onClick={removeVersionEditBasePrompt}
-                  >
-                    <X size={12} weight="regular" />
-                  </button>
-                </div>
+                ) : null}
                 <textarea
                   ref={textareaRef}
                   className="composer-textarea"
                   rows={COMPOSER_PROMPT_MIN_ROWS}
-                  value={modificationInstruction}
-                  aria-label={t("works.editInstruction")}
-                  onChange={(event) => {
-                    setModificationInstruction(event.target.value);
+                  value={versionEditBasePrompt !== null ? modificationInstruction : promptValue}
+                  aria-label={t(versionEditBasePrompt !== null ? "works.editInstruction" : "create.field.prompt")}
+                  onChange={(e) => {
+                    if (versionEditBasePrompt !== null) setModificationInstruction(e.target.value);
+                    else onFieldChanged(promptField, e.target.value);
                     autoResizeTextarea();
                   }}
                   onInput={autoResizeTextarea}
                 />
               </>
-            ) : promptField ? (
-              <textarea
-                ref={textareaRef}
-                className="composer-textarea"
-                rows={COMPOSER_PROMPT_MIN_ROWS}
-                value={promptValue}
-                aria-label={t("create.field.prompt")}
-                onChange={(e) => {
-                  onFieldChanged(promptField, e.target.value);
-                  autoResizeTextarea();
-                }}
-                onInput={autoResizeTextarea}
-              />
             ) : (
-              <div className="py-1 text-[13px] text-[var(--c-text-tertiary)]">
-                {t("create.promptNotSupported")}
-              </div>
+              <div className="py-1 text-[13px] text-[var(--c-text-tertiary)]">{t("create.promptNotSupported")}</div>
             )}
           </div>
 
@@ -2346,7 +1551,7 @@ export function CreatePage(props: Props) {
             role="dialog"
             aria-label={t("create.add.title")}
           >
-            {primaryFileField ? (
+            {canUploadInline ? (
               <div className="composer-popover-section">
                 <button
                   type="button"
@@ -2494,11 +1699,7 @@ export function CreatePage(props: Props) {
                   </div>
                 ) : null}
 
-                {(currentGenerationKind === "image"
-                  ? imageResolutionChoices.length > 0
-                  : selectedProvider?.type === "tuzi_veo"
-                    ? videoResolutionChoices.length > 0
-                    : hasQuickSize) ? (
+                {(usesTierPicker ? tierChoices.length > 0 : hasQuickSize) ? (
                   <div>
                     <p className="composer-popover-heading">
                       {currentGenerationKind === "image"
@@ -2506,35 +1707,20 @@ export function CreatePage(props: Props) {
                         : t("create.quickSize")}
                     </p>
                     <div className="composer-resolution-grid">
-                      {currentGenerationKind === "image"
-                        ? imageResolutionChoices.map((resolution) => (
+                      {usesTierPicker
+                        ? tierChoices.map((tier) => (
                             <button
                               type="button"
-                              key={resolution}
-                              className={`composer-resolution-card ${currentImageResolutionLabel === resolution ? "composer-resolution-card-active" : ""}`}
-                              aria-pressed={currentImageResolutionLabel === resolution}
-                              onClick={() => {
-                                if (!currentImageFamily) {
-                                  return;
-                                }
-                                selectImageVariant(currentImageFamily.id, {
-                                  resolutionLabel: resolution,
-                                });
-                              }}
+                              key={tier}
+                              className={`composer-resolution-card ${currentTierLabel === tier ? "composer-resolution-card-active" : ""}`}
+                              aria-pressed={currentTierLabel === tier}
+                              onClick={() => selectModelTier(tier)}
                             >
-                              <span className="composer-resolution-card__label">{resolution}</span>
+                              <span className="composer-resolution-card__label">{tier}</span>
                             </button>
                           ))
-                        : (selectedProvider?.type === "tuzi_veo"
-                            ? videoResolutionChoices
-                            : qualityField
-                              ? qualityChoices
-                              : sizeChoices).map((size) => {
-                            const active = qualityField ? qualityValue === size : currentSizeDisplay === size;
-                            const isTuziVeo = selectedProvider?.type === "tuzi_veo";
-                            const resolvedActive = isTuziVeo
-                              ? currentVideoVariant?.resolutionLabel === size
-                              : active;
+                        : (qualityField ? qualityChoices : sizeChoices).map((size) => {
+                            const resolvedActive = qualityField ? qualityValue === size : currentSizeDisplay === size;
                             const label = qualityField
                               ? localizeDynamicField(qualityField, t).options.find((option) => option.value === size)?.label ?? size
                               : size;
@@ -2594,23 +1780,10 @@ export function CreatePage(props: Props) {
               </div>
             ) : null}
 
-            {usesOfficialGptImage25Parameters && (resolutionField || qualityField || backgroundField) ? (
+            {usesOfficialGptImage25Parameters && (qualityField || backgroundField) ? (
               <div className="composer-popover-section">
                 <p className="composer-popover-heading">{t("create.quickFormat")}</p>
                 <div className="flex flex-col gap-2">
-                  {resolutionField && !selectedModel?.routing_goal ? (
-                    <select
-                      className="input-base py-1.5"
-                      value={resolutionValue}
-                      aria-label={t("create.field.resolution")}
-                      title={t("create.field.resolution")}
-                      onChange={(event) => onFieldChanged(resolutionField, event.target.value)}
-                    >
-                      {localizeDynamicField(resolutionField, t).options.map((option) => (
-                        <option key={option.value} value={option.value}>{option.label}</option>
-                      ))}
-                    </select>
-                  ) : null}
                   {qualityField ? (
                     <select
                       className="input-base py-1.5"
@@ -2690,7 +1863,7 @@ export function CreatePage(props: Props) {
             <div className="composer-advanced-body">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 {advancedFields.map((field) =>
-                  renderField(field, values, uiFiles, uiReusedFileIds, onFieldChanged, onFileFieldChanged, onReusedFileIdsChanged, t, maxUploadBytes, (message) => setHint(message)),
+                  renderField(field, values, files, reusedFileIds, onFieldChanged, onFileFieldChanged, onReusedFileIdsChanged, t, maxUploadBytes, (message) => setHint(message), advancedDialogRef.current),
                 )}
               </div>
               {selectedProvider?.type === "tuzi_veo" ? <p className="composer-upload-help">{uploadHelp}</p> : null}
@@ -2717,53 +1890,6 @@ export function CreatePage(props: Props) {
       ) : null}
 
     </div>
-  );
-}
-
-/* ── Inline Thumbnail Component ─────────────────────── */
-function InlineThumb({
-  item,
-  removeLabel,
-  onRemove,
-}: {
-  item: { source: "local" | "reused"; file?: File; fileId?: string };
-  removeLabel: string;
-  onRemove: () => void;
-}) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const { t } = useI18n();
-  const gatewayToken = useAppSettingsStore((s) => s.gatewayToken);
-
-  useEffect(() => {
-    setUrl(null);
-    if (item.source === "local" && item.file) {
-      const objectUrl = URL.createObjectURL(item.file);
-      setUrl(objectUrl);
-      return () => URL.revokeObjectURL(objectUrl);
-    }
-    if (item.source === "reused" && item.fileId) {
-      let active = true;
-      let objectUrl: string | undefined;
-      fetchUploadedFileBinary(item.fileId, gatewayToken).then(({ blob }) => {
-        if (!active) return;
-        objectUrl = URL.createObjectURL(blob);
-        setUrl(objectUrl);
-      }).catch(() => {});
-      return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-    }
-  }, [item.source, item.file, item.fileId, gatewayToken]);
-
-  return (
-    <span className="ref-chip ref-chip-attachment">
-      <button type="button" className="ref-chip-preview" disabled={!url} aria-label={t("create.previewRef")} onClick={() => setPreviewOpen(true)}>
-        {url ? <img src={url} alt="" className="ref-chip-thumb" /> : <span className="ref-chip-thumb" />}
-      </button>
-      <button type="button" className="ref-chip-remove" onClick={onRemove} aria-label={removeLabel}>
-        <X size={10} weight="regular" />
-      </button>
-      {url && previewOpen ? <Lightbox open close={() => setPreviewOpen(false)} slides={[{ src: url }]} carousel={{ finite: true }} render={{ buttonPrev: () => null, buttonNext: () => null }} labels={{ Close: t("common.close") }} /> : null}
-    </span>
   );
 }
 
@@ -2803,412 +1929,75 @@ function DynamicInput(props: {
   placeholder?: string;
   maxUploadBytes: number;
   onUploadError: (message: string) => void;
+  portalRoot?: HTMLElement | null;
 }) {
   const { t } = useI18n();
   const gatewayToken = useAppSettingsStore((state) => state.gatewayToken);
-  const {
-    field,
-    value,
-    onValueChange,
-    onFileChange,
-    selectedFiles = [],
-    reusedFileIds = [],
-    onReusedFileIdsChange,
-    placeholder,
-  } = props;
+  const { field, value, onValueChange, onFileChange, selectedFiles = [], reusedFileIds = [], onReusedFileIdsChange, placeholder, maxUploadBytes, onUploadError, portalRoot } = props;
   const resolvedPlaceholder = placeholder ?? field.placeholder ?? "";
-  const durationOptions = isDurationField(field) ? durationOptionsFromField(field) : [];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
-  const [reusedPreviews, setReusedPreviews] = useState<Array<{
-    fileId: string;
-    url: string;
-    name: string;
-  }>>([]);
 
-  const filePreviews = useMemo(
-    () =>
-      selectedFiles.map((file) => ({
-        file,
-        url: URL.createObjectURL(file),
-      })),
-    [selectedFiles],
-  );
-
-  useEffect(() => {
-    return () => {
-      for (const preview of filePreviews) {
-        URL.revokeObjectURL(preview.url);
-      }
-    };
-  }, [filePreviews]);
-
-  useEffect(() => {
-    let active = true;
-    const urlsToRevoke: string[] = [];
-
-    const run = async () => {
-      if ((field.input_type !== "file" && field.input_type !== "file_list") || !reusedFileIds.length) {
-        setReusedPreviews([]);
-        return;
-      }
-      const loaded = await Promise.all(
-        reusedFileIds.map(async (fileId, index) => {
-          try {
-            const { blob, fileName } = await fetchUploadedFileBinary(fileId, gatewayToken);
-            if (!active) {
-              return null;
-            }
-            const url = URL.createObjectURL(blob);
-            urlsToRevoke.push(url);
-            return {
-              fileId,
-              url,
-              name: fileName?.trim() || `reference_${index + 1}`,
-            };
-          } catch {
-            return null;
-          }
-        }),
-      );
-      if (!active) {
-        return;
-      }
-      setReusedPreviews(loaded.filter((item): item is NonNullable<typeof item> => item != null));
-    };
-
-    void run();
-    return () => {
-      active = false;
-      for (const url of urlsToRevoke) {
-        URL.revokeObjectURL(url);
-      }
-    };
-  }, [field.input_type, gatewayToken, reusedFileIds]);
-
-  const activePreviewItems = useMemo(() => {
-    const reusedItems = reusedPreviews.map((item) => ({
-      key: `reused_${item.fileId}`,
-      url: item.url,
-      name: item.name,
-    }));
-    const localItems = filePreviews.map((item, index) => ({
-      key: `local_${item.file.name}_${item.file.size}_${index}`,
-      url: item.url,
-      name: item.file.name,
-    }));
-    return [...reusedItems, ...localItems];
-  }, [filePreviews, reusedPreviews]);
-  const reusedPreviewMap = useMemo(
-    () => new Map(reusedPreviews.map((item) => [item.fileId, item])),
-    [reusedPreviews],
-  );
-  const previewIndexByKey = useMemo(
-    () => new Map(activePreviewItems.map((item, index) => [item.key, index])),
-    [activePreviewItems],
-  );
-
-  useEffect(() => {
-    if (previewIndex == null) {
-      return;
-    }
-    if (previewIndex >= activePreviewItems.length) {
-      setPreviewIndex(activePreviewItems.length ? activePreviewItems.length - 1 : null);
-    }
-  }, [activePreviewItems.length, previewIndex]);
-
-  if (durationOptions.length) {
-    return (
-      <select
-        value={value}
-        required={field.required}
-        onChange={(event) => onValueChange(event.target.value)}
-        className="input-base"
-      >
-        {durationOptions.map((seconds) => (
-          <option key={seconds} value={String(seconds)}>
-            {seconds}
-          </option>
-        ))}
-      </select>
-    );
-  }
-
-  if (field.input_type === "textarea" || field.input_type === "json" || field.input_type === "string_list") {
-    return (
-      <textarea
-        rows={field.input_type === "json" ? 8 : 4}
-        value={value}
-        required={field.required}
-        placeholder={resolvedPlaceholder}
-        onChange={(event) => onValueChange(event.target.value)}
-        className="input-base resize-y"
-      />
-    );
-  }
   if (field.input_type === "select") {
     return (
-      <select
-        value={value}
-        required={field.required}
-        onChange={(event) => onValueChange(event.target.value)}
-        className="input-base"
-      >
-        {(field.options ?? []).map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
+      <select value={value} required={field.required} onChange={(e) => onValueChange(e.target.value)} className="input-base">
+        {(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
       </select>
-    );
-  }
-  if (field.input_type === "boolean") {
-    return (
-      <input
-        type="checkbox"
-        checked={value === "true"}
-        onChange={(event) => onValueChange(event.target.checked ? "true" : "false")}
-      />
     );
   }
   if (field.input_type === "file" || field.input_type === "file_list") {
     const isMulti = field.input_type === "file_list";
-    const hasLocalFiles = selectedFiles.length > 0;
-    const hasReusedFiles = reusedFileIds.length > 0;
-    const hasFiles = hasLocalFiles || hasReusedFiles;
-    const triggerPick = () => fileInputRef.current?.click();
+    const hasFiles = selectedFiles.length > 0 || reusedFileIds.length > 0;
     const mergeFiles = (picked: File[]) => {
-      if (!picked.length) {
+      if (!picked.length) return;
+      if (!isValidImageBatch(picked, maxUploadBytes)) {
+        onUploadError(t("create.uploadInvalid", { help: t("create.uploadHelp", { size: Number((maxUploadBytes / 1024 / 1024).toFixed(2)) }) }));
         return;
       }
-      if (picked.some((file) => !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size === 0 || file.size > props.maxUploadBytes)) {
-        props.onUploadError(t("create.uploadInvalid", { help: t("create.uploadHelp", { size: Number((props.maxUploadBytes / 1024 / 1024).toFixed(2)) }) }));
-        return;
-      }
-      const nextFiles = isMulti ? [...selectedFiles, ...picked] : [picked[0]];
-      onFileChange(nextFiles);
+      onFileChange(isMulti ? [...selectedFiles, ...picked] : [picked[0]]);
     };
-    const removeAt = (index: number) => {
-      onFileChange(selectedFiles.filter((_, currentIndex) => currentIndex !== index));
-    };
-    const removeReusedFile = (fileId: string) => {
-      if (!onReusedFileIdsChange) {
-        return;
-      }
-      const removeIndex = reusedFileIds.indexOf(fileId);
-      if (removeIndex < 0) {
-        return;
-      }
-      const next = reusedFileIds.filter((_, index) => index !== removeIndex);
-      onReusedFileIdsChange(next);
-    };
-    const handleFilePicked = (event: ChangeEvent<HTMLInputElement>) => {
-      const picked = Array.from(event.target.files ?? []);
-      mergeFiles(picked);
-      event.currentTarget.value = "";
-    };
-    const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!isDragOver) {
-        setIsDragOver(true);
-      }
-    };
-    const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const nextTarget = event.relatedTarget as Node | null;
-      if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
-        setIsDragOver(false);
-      }
-    };
-    const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-      setIsDragOver(false);
-      const dropped = Array.from(event.dataTransfer.files ?? []);
-      mergeFiles(dropped);
+    const removeReused = (index: number) => onReusedFileIdsChange?.(reusedFileIds.filter((_, i) => i !== index));
+    const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = e.relatedTarget as Node | null;
+      if (!next || !e.currentTarget.contains(next)) setIsDragOver(false);
     };
 
     return (
       <div
-        className={`min-w-0 rounded-lg transition-colors ${isDragOver ? "bg-accent-bg" : ""
-          }`}
-        onDragOver={handleDragOver}
-        onDragEnter={handleDragOver}
+        className={`min-w-0 rounded-lg transition-colors ${isDragOver ? "bg-accent-bg" : ""}`}
+        onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); if (!isDragOver) setIsDragOver(true); }}
+        onDragEnter={(e) => { e.preventDefault(); e.stopPropagation(); if (!isDragOver) setIsDragOver(true); }}
         onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
+        onDrop={(e) => { e.preventDefault(); e.stopPropagation(); setIsDragOver(false); mergeFiles(Array.from(e.dataTransfer.files ?? [])); }}
       >
-        <input
-          ref={fileInputRef}
-          className="hidden"
-          type="file"
-          accept="image/jpeg,image/png,image/webp"
-          multiple={isMulti}
-          onChange={handleFilePicked}
-        />
-        <div className="flex flex-wrap items-center gap-2 mb-2">
-          <button
-            type="button"
-            className="btn-secondary text-xs"
-            onClick={triggerPick}
-          >
+        <input ref={fileInputRef} className="hidden" type="file" accept="image/jpeg,image/png,image/webp" multiple={isMulti}
+          onChange={(e: ChangeEvent<HTMLInputElement>) => { mergeFiles(Array.from(e.target.files ?? [])); e.currentTarget.value = ""; }} />
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <button type="button" className="btn-secondary text-xs" onClick={() => fileInputRef.current?.click()}>
             <CloudArrowUp size={14} />
-            {!hasFiles
-              ? t("create.fileUploadImage")
-              : isMulti
-                ? t("create.fileAddImage")
-                : t("create.fileReplaceImage")}
+            {!hasFiles ? t("create.fileUploadImage") : isMulti ? t("create.fileAddImage") : t("create.fileReplaceImage")}
           </button>
-          {hasFiles ? <span className="text-xs text-[var(--c-text-tertiary)]">
-            {hasReusedFiles && !hasLocalFiles
-              ? t("create.fileReusedCount", { count: reusedFileIds.length })
-              : isMulti
-                ? t("create.fileSelectedCount", { count: selectedFiles.length + reusedFileIds.length })
-                : t("create.fileSelectedCount", { count: 1 })}
-          </span> : null}
+          {hasFiles ? (
+            <span className="text-xs text-[var(--c-text-tertiary)]">
+              {reusedFileIds.length && !selectedFiles.length
+                ? t("create.fileReusedCount", { count: reusedFileIds.length })
+                : t("create.fileSelectedCount", { count: isMulti ? selectedFiles.length + reusedFileIds.length : 1 })}
+            </span>
+          ) : null}
         </div>
-
         {hasFiles ? (
           <div className="flex flex-wrap gap-2">
-            {reusedFileIds.map((fileId, index) => {
-              const item = reusedPreviewMap.get(fileId);
-              const previewIndexForItem = previewIndexByKey.get(`reused_${fileId}`) ?? -1;
-              return (
-                <article key={`${fileId}_${index}`} className="ref-chip ref-chip-attachment">
-                  {item ? (
-                    <button
-                      type="button"
-                      className="ref-chip-preview"
-                      aria-label={t("create.previewRef")}
-                      onClick={() => {
-                        if (previewIndexForItem >= 0) {
-                          setPreviewIndex(previewIndexForItem);
-                        }
-                      }}
-                    >
-                      <img className="ref-chip-thumb" src={item.url} alt="" />
-                    </button>
-                  ) : (
-                    <span className="ref-chip-thumb" />
-                  )}
-                    <button
-                      type="button"
-                      className="ref-chip-remove"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        removeReusedFile(fileId);
-                      }}
-                      aria-label={t("create.fileRemove")}
-                    >
-                      <X size={10} weight="regular" />
-                    </button>
-                </article>
-              );
-            })}
-            {filePreviews.map((item, index) => (
-              <article key={`${item.file.name}_${item.file.size}_${index}`} className="ref-chip ref-chip-attachment">
-                <button
-                  type="button"
-                  className="ref-chip-preview"
-                  aria-label={t("create.previewRef")}
-                  onClick={() => {
-                    const previewIndexForItem =
-                      previewIndexByKey.get(`local_${item.file.name}_${item.file.size}_${index}`) ?? -1;
-                    if (previewIndexForItem >= 0) {
-                      setPreviewIndex(previewIndexForItem);
-                    }
-                  }}
-                >
-                  <img className="ref-chip-thumb" src={item.url} alt="" />
-                </button>
-                  <button
-                    type="button"
-                    className="ref-chip-remove"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      removeAt(index);
-                    }}
-                    aria-label={t("create.fileRemove")}
-                  >
-                    <X size={10} weight="regular" />
-                  </button>
-              </article>
+            {reusedFileIds.map((fileId, i) => (
+              <AttachmentChip key={`${fileId}_${i}`} fileId={fileId} token={gatewayToken} portalRoot={portalRoot}
+                previewLabel={t("create.previewRef")} removeLabel={t("create.fileRemove")} closeLabel={t("common.close")} onRemove={() => removeReused(i)} />
             ))}
-          </div>
-        ) : null}
-
-        {previewIndex != null && activePreviewItems[previewIndex] ? (
-          <div
-            className="reference-preview fixed inset-0 z-50 flex items-center justify-center bg-overlay"
-            role="dialog"
-            aria-modal="true"
-            onClick={() => setPreviewIndex(null)}
-          >
-            <div
-              className="relative flex flex-col items-center gap-4 max-w-[90vw] max-h-[90vh]"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <div className="reference-preview-header">
-                <p className="m-0 text-xs">
-                  {t("works.lightboxIndex", { index: previewIndex + 1, total: activePreviewItems.length })}
-                </p>
-                <button
-                  type="button"
-                  className="media-overlay-icon-button reference-preview-close"
-                  aria-label={t("common.close")}
-                  onClick={() => setPreviewIndex(null)}
-                >
-                  <X size={20} />
-                </button>
-              </div>
-              <div className="relative flex items-center gap-4">
-                {activePreviewItems.length > 1 ? (
-                  <button
-                    type="button"
-                    className="media-overlay-icon-button reference-preview-nav reference-preview-nav--previous"
-                    aria-label={t("works.lightboxPrev")}
-                    onClick={() =>
-                      setPreviewIndex((current) =>
-                        current == null
-                          ? 0
-                          : current > 0
-                            ? current - 1
-                            : activePreviewItems.length - 1,
-                      )
-                    }
-                  >
-                    <CaretLeft size={18} weight="bold" />
-                  </button>
-                ) : null}
-                <img
-                  className="max-w-[80vw] max-h-[75vh] rounded-xl object-contain"
-                  src={activePreviewItems[previewIndex].url}
-                  alt={activePreviewItems[previewIndex].name}
-                />
-                {activePreviewItems.length > 1 ? (
-                  <button
-                    type="button"
-                    className="media-overlay-icon-button reference-preview-nav reference-preview-nav--next"
-                    aria-label={t("works.lightboxNext")}
-                    onClick={() =>
-                      setPreviewIndex((current) =>
-                        current == null
-                          ? 0
-                          : current < activePreviewItems.length - 1
-                            ? current + 1
-                            : 0,
-                      )
-                    }
-                  >
-                    <CaretRight size={18} weight="bold" />
-                  </button>
-                ) : null}
-              </div>
-            </div>
+            {selectedFiles.map((file, i) => (
+              <AttachmentChip key={`${file.name}_${file.size}_${i}`} file={file} token={gatewayToken} portalRoot={portalRoot}
+                previewLabel={t("create.previewRef")} removeLabel={t("create.fileRemove")} closeLabel={t("common.close")}
+                onRemove={() => onFileChange(selectedFiles.filter((_, idx) => idx !== i))} />
+            ))}
           </div>
         ) : null}
       </div>
@@ -3216,1006 +2005,286 @@ function DynamicInput(props: {
   }
   if (field.input_type === "number") {
     return (
-      <input
-        type="number"
-        value={value}
-        required={field.required}
-        min={field.min ?? undefined}
-        max={field.max ?? undefined}
-        step={field.step ?? undefined}
-        placeholder={resolvedPlaceholder}
-        onChange={(event) => onValueChange(event.target.value)}
-        className="input-base font-mono"
-      />
+      <input type="number" value={value} required={field.required} min={field.min ?? undefined} max={field.max ?? undefined} step={field.step ?? undefined}
+        placeholder={resolvedPlaceholder} onChange={(e) => onValueChange(e.target.value)} className="input-base font-mono" />
     );
   }
+  return <input type={field.input_type === "password" ? "password" : "text"} value={value} required={field.required} placeholder={resolvedPlaceholder}
+    onChange={(e) => onValueChange(e.target.value)} className="input-base" />;
+}
+
+function isValidImageBatch(files: File[], maxBytes: number): boolean {
+  return files.every((f) => ["image/jpeg", "image/png", "image/webp"].includes(f.type) && f.size > 0 && f.size <= maxBytes);
+}
+
+function RetryAlert({ className, message, retryLabel, onRetry }: { className: string; message: string; retryLabel: string; onRetry: () => void }) {
   return (
-    <input
-      type={field.input_type === "password" ? "password" : "text"}
-      value={value}
-      required={field.required}
-      placeholder={resolvedPlaceholder}
-      onChange={(event) => onValueChange(event.target.value)}
-      className="input-base"
-    />
+    <div className={className} role="alert">
+      <span className="min-w-0 break-words">{message}</span>
+      <button type="button" className="btn-secondary" onClick={onRetry}>{retryLabel}</button>
+    </div>
   );
+}
+
+function findOptField(op: ProviderModelOperationInfo | null, ...keys: string[]) {
+  return op?.fields.find((f) => f.target === "provider_options" && keys.includes(f.key)) ?? null;
 }
 
 function isImageProviderType(providerType: string): boolean {
   return providerType.toLowerCase().includes("image");
 }
 
-function pickProviderByKind(
-  providers: ProviderInfo[],
-  kind: "image" | "video",
-  preferredProviderId: string,
-): ProviderInfo | null {
+function pickProviderByKind(providers: ProviderInfo[], kind: "image" | "video", preferredId: string): ProviderInfo | null {
   const matches = listVisibleProvidersByKind(providers, kind);
-  if (!matches.length) {
-    return null;
-  }
-  return matches.find((provider) => provider.id === preferredProviderId) ?? matches[0];
+  return matches.find((p) => p.id === preferredId) ?? matches[0] ?? null;
 }
 
-function listVisibleProvidersByKind(
-  providers: ProviderInfo[],
-  kind: "image" | "video",
-): ProviderInfo[] {
-  const filtered = providers.filter((provider) =>
-    kind === "image" ? isImageProviderType(provider.type) : !isImageProviderType(provider.type),
-  );
-  if (kind === "image") {
-    return filtered;
-  }
-  return sortProvidersByPriority(filtered, VIDEO_PROVIDER_PRIORITY);
+function listVisibleProvidersByKind(providers: ProviderInfo[], kind: "image" | "video"): ProviderInfo[] {
+  return providers.filter((p) => (kind === "image" ? isImageProviderType(p.type) : !isImageProviderType(p.type)));
 }
 
-function collectImageModelFamilies(providers: ProviderInfo[]): ImageModelFamily[] {
-  const families = new Map<string, ImageModelFamily>();
-  for (const provider of providers) {
-    for (const model of provider.models) {
-      const parsed = parseImageModelVariant(model);
-      const familyId = `${provider.id}::${parsed.familyLabel}`;
-      const existing =
-        families.get(familyId) ??
-        {
-          id: familyId,
-          label: parsed.familyLabel,
-          provider,
-          variants: [],
-        };
-      existing.variants.push({
-        familyId,
-        familyLabel: parsed.familyLabel,
-        provider,
-        model,
-        resolutionKey: parsed.resolutionKey,
-        resolutionLabel: parsed.resolutionLabel,
-        asyncEnabled: parsed.asyncEnabled,
-        generateOperation: model.operations.find((operation) => operation.id === "generate") ?? null,
-        editOperation: model.operations.find((operation) => operation.id === "edit") ?? null,
-      });
-      families.set(familyId, existing);
-    }
-  }
-  return Array.from(families.values()).map((family) => ({
-    ...family,
-    variants: family.variants.sort((left, right) => {
-      const resolutionOrder = rankImageResolution(left.resolutionKey) - rankImageResolution(right.resolutionKey);
-      if (resolutionOrder !== 0) {
-        return resolutionOrder;
-      }
-      return Number(left.asyncEnabled) - Number(right.asyncEnabled);
-    }),
-  }));
-}
-
-function collectTuziVideoModelFamilies(providers: ProviderInfo[]): VideoModelFamily[] {
-  const families = new Map<string, VideoModelFamily>();
-  for (const provider of providers) {
-    if (provider.type !== "tuzi_veo") {
-      continue;
-    }
-    for (const model of provider.models) {
-      const parsed = parseVideoModelVariant(model);
-      const familyId = `${provider.id}::${parsed.familyLabel}`;
-      const existing =
-        families.get(familyId) ??
-        {
-          id: familyId,
-          label: parsed.familyLabel,
-          provider,
-          variants: [],
-        };
-      existing.variants.push({
-        familyId,
-        familyLabel: parsed.familyLabel,
-        provider,
-        model,
-        operation: model.operations.find((operation) => operation.is_default) ?? model.operations[0] ?? null,
-        resolutionKey: parsed.resolutionKey,
-        resolutionLabel: parsed.resolutionLabel,
-      });
-      families.set(familyId, existing);
-    }
-  }
-  return Array.from(families.values()).map((family) => ({
-    ...family,
-    variants: family.variants.sort(
-      (left, right) => rankVideoResolution(left.resolutionKey) - rankVideoResolution(right.resolutionKey),
-    ),
-  }));
-}
-
-function parseVideoModelVariant(model: ProviderModelInfo): {
-  familyLabel: string;
-  resolutionKey: "720p" | "4k";
-  resolutionLabel: "720P" | "4K";
-} {
-  const normalizedName = model.name.toLowerCase();
-  const normalizedDisplay = model.display_name.toLowerCase();
-  const resolutionKey = normalizedName.includes("4k") || normalizedDisplay.includes("4k")
-    ? "4k"
-    : "720p";
-  const resolutionLabel = resolutionKey === "4k" ? "4K" : "720P";
-  const familyLabel = model.display_name
-    .replace(/\s+4k\b/gi, "")
-    .replace(/\s+720p\b/gi, "")
-    .trim();
-  return {
-    familyLabel: familyLabel || model.display_name,
-    resolutionKey,
-    resolutionLabel,
-  };
-}
-
-function pickVideoFamilyVariant(
-  family: VideoModelFamily,
-  options: { resolutionKey?: "720p" | "4k" },
-): VideoModelVariant | null {
-  const targetResolution = options.resolutionKey;
-  return (
-    family.variants.find(
-      (variant) => targetResolution == null || variant.resolutionKey === targetResolution,
-    ) ??
-    family.variants[0] ??
-    null
-  );
-}
-
-function videoResolutionLabelToKey(label: string): "720p" | "4k" {
-  const normalized = label.trim().toLowerCase();
-  return normalized === "4k" ? "4k" : "720p";
-}
-
-function rankVideoResolution(key: "720p" | "4k"): number {
-  return key === "4k" ? 1 : 0;
-}
-
-function parseImageModelVariant(model: ProviderModelInfo): {
-  familyLabel: string;
-  resolutionKey: "1k" | "2k" | "4k";
-  resolutionLabel: "1K" | "2K" | "4K";
-  asyncEnabled: boolean;
-} {
-  const normalizedName = model.name.toLowerCase();
-  const normalizedDisplay = model.display_name.toLowerCase();
-  const asyncEnabled = normalizedName.includes("async") || normalizedDisplay.includes("async");
-  const resolutionKey = normalizedName.includes("4k") || normalizedDisplay.includes("4k")
-    ? "4k"
-    : normalizedName.includes("2k") || normalizedDisplay.includes("2k")
-      ? "2k"
-      : "1k";
-  const resolutionLabel = resolutionKeyToLabel(resolutionKey);
-  const familyLabel = model.display_name
-        .replace(/\s*\(1k\)/i, "")
-        .replace(/\s+1k\b/gi, "")
-        .replace(/\s+2k\b/gi, "")
-        .replace(/\s+4k\b/gi, "")
-        .replace(/\s+async\b/gi, "")
-        .trim();
-  return {
-    familyLabel: familyLabel || model.display_name,
-    resolutionKey,
-    resolutionLabel,
-    asyncEnabled,
-  };
-}
-
-function pickImageFamilyVariant(
-  family: ImageModelFamily,
-  options: { resolutionKey?: "1k" | "2k" | "4k"; asyncEnabled?: boolean },
-): ImageModelVariant | null {
-  const targetResolution = options.resolutionKey;
-  const targetAsync = options.asyncEnabled;
-  return (
-    family.variants.find(
-      (variant) =>
-        (targetResolution == null || variant.resolutionKey === targetResolution) &&
-        (targetAsync == null || variant.asyncEnabled === targetAsync),
-    ) ??
-    family.variants.find((variant) => targetResolution == null || variant.resolutionKey === targetResolution) ??
-    family.variants.find((variant) => targetAsync == null || variant.asyncEnabled === targetAsync) ??
-    family.variants[0] ??
-    null
-  );
-}
-
-function resolutionLabelToKey(label: string): "1k" | "2k" | "4k" {
-  const normalized = label.trim().toLowerCase();
-  if (normalized === "4k") {
-    return "4k";
-  }
-  if (normalized === "2k") {
-    return "2k";
-  }
-  return "1k";
-}
-
-function resolutionKeyToLabel(key: "1k" | "2k" | "4k"): "1K" | "2K" | "4K" {
-  if (key === "4k") {
-    return "4K";
-  }
-  if (key === "2k") {
-    return "2K";
-  }
-  return "1K";
-}
-
-function rankImageResolution(key: "1k" | "2k" | "4k"): number {
-  if (key === "1k") {
-    return 0;
-  }
-  if (key === "2k") {
-    return 1;
-  }
-  return 2;
+function getModelTierLabel(model: ProviderModelInfo, kind: "image" | "video"): string {
+  const goalTier = model.routing_goal?.resolution_tier?.trim();
+  if (goalTier) return goalTier.toUpperCase();
+  const hay = `${model.name} ${model.display_name}`.toLowerCase();
+  if (hay.includes("4k")) return "4K";
+  if (kind === "image") return hay.includes("2k") ? "2K" : "1K";
+  return hay.includes("1080p") ? "1080P" : "720P";
 }
 
 function buildRatioPreviewStyle(ratio: string): CSSProperties {
-  const match = ratio.match(/^\s*(\d+)\s*:\s*(\d+)\s*$/);
-  if (!match) {
-    return {
-      width: "18px",
-      height: "12px",
-    };
-  }
-
-  const width = Number(match[1]);
-  const height = Number(match[2]);
-  if (!(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)) {
-    return {
-      width: "18px",
-      height: "12px",
-    };
-  }
-
-  const maxWidth = 28;
-  const maxHeight = 14;
-  const minSize = 8;
-  const scale = Math.min(maxWidth / width, maxHeight / height);
-
-  return {
-    width: `${Math.max(minSize, Math.round(width * scale))}px`,
-    height: `${Math.max(minSize, Math.round(height * scale))}px`,
-  };
+  const parsed = parseDimensionPair(ratio);
+  if (!parsed || parsed.sep !== ":") return { width: "18px", height: "12px" };
+  const scale = Math.min(28 / parsed.width, 14 / parsed.height);
+  return { width: `${Math.max(8, Math.round(parsed.width * scale))}px`, height: `${Math.max(8, Math.round(parsed.height * scale))}px` };
 }
 
-function sortProvidersByPriority(
-  providers: ProviderInfo[],
-  priority: string[],
-): ProviderInfo[] {
-  const rank = new Map(priority.map((id, index) => [id, index]));
-  const indexed = providers.map((provider, index) => ({ provider, index }));
-  indexed.sort((left, right) => {
-    const leftRank = rank.get(left.provider.id);
-    const rightRank = rank.get(right.provider.id);
-    const leftOrder = leftRank == null ? Number.MAX_SAFE_INTEGER : leftRank;
-    const rightOrder = rightRank == null ? Number.MAX_SAFE_INTEGER : rightRank;
-    if (leftOrder !== rightOrder) {
-      return leftOrder - rightOrder;
-    }
-    return left.index - right.index;
-  });
-  return indexed.map((item) => item.provider);
-}
-
-function readLastSubmittedTaskId(): string | null {
-  try {
-    const raw = localStorage.getItem(LAST_SUBMITTED_TASK_KEY);
-    if (!raw) {
-      return null;
-    }
-    const parsed = JSON.parse(raw) as { taskId?: unknown; savedAt?: unknown };
-    const taskId = typeof parsed.taskId === "string" ? parsed.taskId.trim() : "";
-    const savedAt = typeof parsed.savedAt === "string" ? parsed.savedAt : "";
-    if (!taskId || !savedAt) {
-      localStorage.removeItem(LAST_SUBMITTED_TASK_KEY);
-      return null;
-    }
-    const savedTime = Date.parse(savedAt);
-    if (!Number.isFinite(savedTime) || Date.now() - savedTime > LAST_SUBMITTED_TASK_MAX_AGE_MS) {
-      localStorage.removeItem(LAST_SUBMITTED_TASK_KEY);
-      return null;
-    }
-    return taskId;
-  } catch {
-    return null;
-  }
-}
-
-function persistLastSubmittedTaskId(taskId: string | null): void {
-  try {
-    if (!taskId) {
-      localStorage.removeItem(LAST_SUBMITTED_TASK_KEY);
-      return;
-    }
-    localStorage.setItem(
-      LAST_SUBMITTED_TASK_KEY,
-      JSON.stringify({ taskId, savedAt: new Date().toISOString() }),
-    );
-  } catch {
-    // ignore storage failures
-  }
-}
-
-interface ResolutionChoice {
-  value: string;
-  ratio: string;
-  size: string;
-}
-
+interface ResolutionChoice { value: string; ratio: string; size: string; }
 type OrientationMode = "landscape" | "portrait";
 
-function buildResolutionChoices(
-  field: ProviderOperationField | null,
-  currentValue: string,
-): ResolutionChoice[] {
-  if (!field) {
-    return [];
-  }
-  const values = (field.options ?? []).map((option) => option.value).filter(Boolean);
-  if (!values.length && currentValue.trim()) {
-    values.push(currentValue.trim());
-  }
-  return values.map((value) => {
-    const parsed = parseResolutionMeta(value);
-    return {
-      value,
-      ratio: parsed.ratio,
-      size: parsed.size,
-    };
-  });
+function buildResolutionChoices(field: ProviderOperationField | null, currentValue: string): ResolutionChoice[] {
+  if (!field) return [];
+  const values = (field.options ?? []).map((o) => o.value).filter(Boolean);
+  if (!values.length && currentValue.trim()) values.push(currentValue.trim());
+  return values.map((value) => ({ value, ...parseResolutionMeta(value) }));
 }
 
-function pickResolutionValue(
-  field: ProviderOperationField,
-  currentValue: string,
-  matcher: { ratio?: string; size?: string },
-): string | null {
+function pickResolutionValue(field: ProviderOperationField, currentValue: string, matcher: { ratio?: string; size?: string }): string | null {
   const choices = buildResolutionChoices(field, currentValue);
-  if (!choices.length) {
-    return null;
-  }
+  if (!choices.length) return null;
   const current = parseResolutionMeta(currentValue);
   const targetRatio = matcher.ratio ?? current.ratio;
   const targetSize = matcher.size ?? current.size;
-
-  const fullMatch = choices.find(
-    (item) =>
-      (!targetRatio || item.ratio === targetRatio) &&
-      (!targetSize || item.size === targetSize),
-  );
-  if (fullMatch) {
-    return fullMatch.value;
-  }
-  const ratioMatch = choices.find((item) => !targetRatio || item.ratio === targetRatio);
-  if (ratioMatch) {
-    return ratioMatch.value;
-  }
-  const sizeMatch = choices.find((item) => !targetSize || item.size === targetSize);
-  if (sizeMatch) {
-    return sizeMatch.value;
-  }
-  return choices[0].value;
+  return (choices.find((i) => (!targetRatio || i.ratio === targetRatio) && (!targetSize || i.size === targetSize))
+    ?? choices.find((i) => !targetRatio || i.ratio === targetRatio)
+    ?? choices.find((i) => !targetSize || i.size === targetSize)
+    ?? choices[0]).value;
 }
 
-function pickResolutionValueByOrientation(
-  field: ProviderOperationField,
-  currentValue: string,
-  orientation: OrientationMode,
-): string | null {
+function pickResolutionValueByOrientation(field: ProviderOperationField, currentValue: string, orientation: OrientationMode): string | null {
   const choices = buildResolutionChoices(field, currentValue);
-  if (!choices.length) {
-    return null;
-  }
+  const oriented = choices.filter((item) => inferResolutionOrientation(item.value) === orientation);
+  if (!oriented.length) return null;
   const current = parseResolutionMeta(currentValue);
-  const orientedChoices = choices.filter((item) => inferResolutionOrientation(item.value) === orientation);
-  if (!orientedChoices.length) {
-    return null;
-  }
-  const sizeMatched = orientedChoices.find((item) => !current.size || item.size === current.size);
-  if (sizeMatched) {
-    return sizeMatched.value;
-  }
-  return orientedChoices[0].value;
+  return (oriented.find((item) => !current.size || item.size === current.size) ?? oriented[0]).value;
 }
 
 function parseResolutionMeta(raw: string): { ratio: string; size: string } {
   const normalized = raw.trim().toLowerCase();
-  if (!normalized) {
-    return { ratio: "", size: "" };
-  }
+  if (!normalized) return { ratio: "", size: "" };
   const ratioMatch = normalized.match(/^(\d+)\s*:\s*(\d+)$/);
-  if (ratioMatch) {
-    return {
-      ratio: `${Number(ratioMatch[1])}:${Number(ratioMatch[2])}`,
-      size: "",
-    };
-  }
-
-  const resolutionMatch = normalized.match(/^(\d+)\s*[x]\s*(\d+)$/);
-  if (resolutionMatch) {
-    const width = Number(resolutionMatch[1]);
-    const height = Number(resolutionMatch[2]);
-    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
-      let size = `${Math.min(width, height)}P`;
-      if (Math.max(width, height) >= 3840 || Math.min(width, height) >= 2160) {
-        size = "4K";
-      } else if (Math.max(width, height) >= 2560 || Math.min(width, height) >= 1440) {
-        size = "2K";
-      }
-      return {
-        ratio: normalizeAspectRatio(width, height),
-        size,
-      };
+  if (ratioMatch) return { ratio: `${Number(ratioMatch[1])}:${Number(ratioMatch[2])}`, size: "" };
+  const resMatch = normalized.match(/^(\d+)\s*x\s*(\d+)$/);
+  if (resMatch) {
+    const w = Number(resMatch[1]);
+    const h = Number(resMatch[2]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      const size = Math.max(w, h) >= 3840 || Math.min(w, h) >= 2160 ? "4K" : Math.max(w, h) >= 2560 || Math.min(w, h) >= 1440 ? "2K" : `${Math.min(w, h)}P`;
+      return { ratio: normalizeAspectRatio(w, h), size };
     }
   }
-
   const sizeMatch = normalized.match(/^(\d+)\s*p$/);
-  if (sizeMatch) {
-    return {
-      ratio: "",
-      size: `${Number(sizeMatch[1])}P`,
-    };
-  }
-  return {
-    ratio: raw.trim(),
-    size: raw.trim(),
-  };
+  if (sizeMatch) return { ratio: "", size: `${Number(sizeMatch[1])}P` };
+  return { ratio: raw.trim(), size: raw.trim() };
 }
 
 function inferResolutionOrientation(raw: string): OrientationMode | null {
-  const normalized = raw.trim().toLowerCase();
-  const match = normalized.match(/^(\d+)\s*[:x]\s*(\d+)$/);
-  if (!match) {
-    return null;
-  }
-  const left = Number(match[1]);
-  const right = Number(match[2]);
-  if (!(Number.isFinite(left) && Number.isFinite(right) && left > 0 && right > 0)) {
-    return null;
-  }
-  if (left === right) {
-    return null;
-  }
-  return left > right ? "landscape" : "portrait";
+  const parsed = parseDimensionPair(raw);
+  if (!parsed || parsed.sep === "/" || parsed.width === parsed.height) return null;
+  return parsed.width > parsed.height ? "landscape" : "portrait";
 }
 
 function normalizeAspectRatio(width: number, height: number): string {
   const target = width / height;
-  const candidates: Array<[string, number]> = [
-    ["21:9", 21 / 9],
-    ["16:9", 16 / 9],
-    ["9:16", 9 / 16],
-    ["4:3", 4 / 3],
-    ["3:4", 3 / 4],
-    ["1:1", 1],
-    ["3:2", 3 / 2],
-    ["2:3", 2 / 3],
-    ["4:5", 4 / 5],
-    ["5:4", 5 / 4],
+  const presets: Array<[string, number]> = [
+    ["21:9", 21 / 9], ["16:9", 16 / 9], ["9:16", 9 / 16], ["4:3", 4 / 3], ["3:4", 3 / 4],
+    ["1:1", 1], ["3:2", 3 / 2], ["2:3", 2 / 3], ["4:5", 4 / 5], ["5:4", 5 / 4],
   ];
-  let best = candidates[0];
+  let best = presets[0];
   let diff = Math.abs(target - best[1]);
-  for (let index = 1; index < candidates.length; index += 1) {
-    const currentDiff = Math.abs(target - candidates[index][1]);
-    if (currentDiff < diff) {
-      diff = currentDiff;
-      best = candidates[index];
-    }
+  for (let i = 1; i < presets.length; i += 1) {
+    const curDiff = Math.abs(target - presets[i][1]);
+    if (curDiff < diff) { diff = curDiff; best = presets[i]; }
   }
-  if (diff <= 0.12) {
-    return best[0];
-  }
-  const divisor = greatestCommonDivisor(width, height);
-  return `${Math.round(width / divisor)}:${Math.round(height / divisor)}`;
-}
-
-function greatestCommonDivisor(left: number, right: number): number {
-  let a = Math.abs(Math.round(left));
-  let b = Math.abs(Math.round(right));
-  while (b !== 0) {
-    const remainder = a % b;
-    a = b;
-    b = remainder;
-  }
-  return a || 1;
+  if (diff <= 0.12) return best[0];
+  const d = gcd(width, height);
+  return `${Math.round(width / d)}:${Math.round(height / d)}`;
 }
 
 function renderField(
-  field: ProviderOperationField,
-  values: Record<string, string>,
-  files: Record<string, File[]>,
-  reusedFileIds: Record<string, string[]>,
-  onFieldChanged: (field: ProviderOperationField, nextValue: string) => void,
-  onFileChanged: (field: ProviderOperationField, nextFiles: File[]) => void,
-  onReusedFileIdsChanged: (field: ProviderOperationField, nextFileIds: string[]) => void,
-  t: ReturnType<typeof useI18n>["t"],
-  maxUploadBytes: number,
-  onUploadError: (message: string) => void,
+  field: ProviderOperationField, values: Record<string, string>, files: Record<string, File[]>, reusedFileIds: Record<string, string[]>,
+  onFieldChanged: (field: ProviderOperationField, nextValue: string) => void, onFileChanged: (field: ProviderOperationField, nextFiles: File[]) => void,
+  onReusedFileIdsChanged: (field: ProviderOperationField, nextFileIds: string[]) => void, t: ReturnType<typeof useI18n>["t"],
+  maxUploadBytes: number, onUploadError: (message: string) => void, portalRoot?: HTMLElement | null,
 ) {
   const key = fieldKey(field);
-  const value = values[key] ?? "";
-  const selectedFiles = files[key] ?? [];
-  const reusedIds = reusedFileIds[key] ?? [];
-  const localizedField = localizeDynamicField(field, t);
-  const inputField =
-    field.target === "provider_options" &&
-    field.key === "output_format" &&
-    values["provider_options:background"] === "transparent"
-      ? { ...localizedField, options: localizedField.options.filter((option) => option.value !== "jpeg") }
-      : localizedField;
+  const localized = localizeDynamicField(field, t);
+  const inputField = field.target === "provider_options" && field.key === "output_format" && values["provider_options:background"] === "transparent"
+    ? { ...localized, options: localized.options.filter((o) => o.value !== "jpeg") }
+    : localized;
   const Wrapper = field.input_type === "file" || field.input_type === "file_list" ? "div" : "label";
   return (
     <Wrapper key={key} className="flex min-w-0 flex-col gap-2">
-    <span id={`composer-field-${field.key}`} className="text-label">{inputField.label}</span>
-      <DynamicInput
-        field={inputField}
-        value={value}
-        selectedFiles={selectedFiles}
-        reusedFileIds={reusedIds}
-        onReusedFileIdsChange={(nextFileIds) => onReusedFileIdsChanged(field, nextFileIds)}
-        onValueChange={(next) => onFieldChanged(field, next)}
-        onFileChange={(nextFiles) => onFileChanged(field, nextFiles)}
-        maxUploadBytes={maxUploadBytes}
-        onUploadError={onUploadError}
-      />
+      <span id={`composer-field-${field.key}`} className="text-label">{inputField.label}</span>
+      <DynamicInput field={inputField} value={values[key] ?? ""} selectedFiles={files[key] ?? []} reusedFileIds={reusedFileIds[key] ?? []}
+        onReusedFileIdsChange={(ids) => onReusedFileIdsChanged(field, ids)} onValueChange={(v) => onFieldChanged(field, v)}
+        onFileChange={(f) => onFileChanged(field, f)} maxUploadBytes={maxUploadBytes} onUploadError={onUploadError} portalRoot={portalRoot} />
       {["end_frame_file_id", "input_reference_file_ids", "input_fidelity"].includes(field.key) ? <small className="text-xs text-[var(--c-text-secondary)]">{t(`create.help.${field.key}`)}</small> : null}
     </Wrapper>
   );
 }
 
-function applySettingDefaults(
-  values: Record<string, string>,
-  operation: ProviderModelOperationInfo,
-  settings: AppSettingsState,
-  providerId: string,
-): void {
-  const resolvedDefaults = resolveGenerationDefaults(settings, providerId);
+function findPrefField(op: ProviderModelOperationInfo, ...keys: string[]) {
+  return op.fields.find((f) => keys.includes(f.key) && (f.target === "provider_options" || f.target === "request")) ?? null;
+}
 
-  const formatField = findField(operation, "output_format");
-  if (formatField && values[fieldKey(formatField)] === undefined && resolvedDefaults.defaultOutputFormat
-    && formatField.options.some((option) => option.value === resolvedDefaults.defaultOutputFormat)) {
-    values[fieldKey(formatField)] = resolvedDefaults.defaultOutputFormat;
+function applySettingDefaults(values: Record<string, string>, op: ProviderModelOperationInfo, settings: AppSettingsState, providerId: string): void {
+  const defaults = resolveGenerationDefaults(settings, providerId);
+  const setIfMissing = (field: ProviderOperationField | null, value: string | undefined, requireOptionMatch = false) => {
+    if (!field || !value) return;
+    if (requireOptionMatch && field.options.length && !field.options.some((o) => o.value === value)) return;
+    const key = fieldKey(field);
+    if (values[key] === undefined || (!requireOptionMatch && !values[key])) values[key] = value;
+  };
+  const formatField = findField(op, "output_format");
+  if (formatField && values[fieldKey(formatField)] === undefined && defaults.defaultOutputFormat && formatField.options.some((o) => o.value === defaults.defaultOutputFormat)) {
+    values[fieldKey(formatField)] = defaults.defaultOutputFormat;
   }
-
-  const durationField = findField(operation, "duration_sec");
-  if (durationField) {
-    const key = fieldKey(durationField);
-    if (!values[key]) {
-      values[key] = String(resolvedDefaults.defaultDurationSec);
-    }
+  setIfMissing(findField(op, "duration_sec"), String(defaults.defaultDurationSec));
+  setIfMissing(findPrefField(op, "quality", "resolution_tier"), defaults.defaultQuality, true);
+  const resolutionField = findField(op, "resolution");
+  if (resolutionField && !values[fieldKey(resolutionField)]) {
+    const matched = pickResolutionValue(resolutionField, "", { ratio: defaults.defaultRatio });
+    if (matched) values[fieldKey(resolutionField)] = matched;
   }
-  const qualityField =
-    operation.fields.find(
-      (field) =>
-        (field.key === "quality" || field.key === "resolution_tier") &&
-        (field.target === "provider_options" || field.target === "request"),
-    ) ?? null;
-  if (qualityField && resolvedDefaults.defaultQuality &&
-      (!qualityField.options.length || qualityField.options.some((option) => option.value === resolvedDefaults.defaultQuality))) {
-    const key = fieldKey(qualityField);
-    if (!values[key]) {
-      values[key] = resolvedDefaults.defaultQuality;
-    }
-  }
-
-  const resolutionField = findField(operation, "resolution");
-  if (resolutionField) {
-    const key = fieldKey(resolutionField);
-    if (!values[key]) {
-      const matched = pickResolutionValue(resolutionField, "", {
-        ratio: resolvedDefaults.defaultRatio,
-      });
-      if (matched) {
-        values[key] = matched;
-      }
-    }
-  }
-
-  const aspectRatioField =
-    operation.fields.find(
-      (field) =>
-        field.key === "aspect_ratio" &&
-        (field.target === "provider_options" || field.target === "request"),
-    ) ?? null;
-  if (aspectRatioField) {
-    const key = fieldKey(aspectRatioField);
-    if (!values[key]) {
-      values[key] = resolvedDefaults.defaultRatio;
-    }
-  }
+  setIfMissing(findPrefField(op, "aspect_ratio"), defaults.defaultRatio);
 }
 
 function captureProviderDefaultsFromValues(
-  settings: AppSettingsState,
-  providerId: string,
-  operation: ProviderModelOperationInfo | null,
-  values: Record<string, string>,
+  settings: AppSettingsState, providerId: string, op: ProviderModelOperationInfo | null, values: Record<string, string>,
 ): ProviderGenerationDefaults {
   const fallback = resolveGenerationDefaults(settings, providerId);
-  if (!operation) {
-    return fallback;
-  }
-
-  let nextRatio = fallback.defaultRatio;
-  let nextDurationSec = fallback.defaultDurationSec;
-  let nextQuality = fallback.defaultQuality;
-
-  const durationField = findField(operation, "duration_sec");
-  if (durationField) {
-    const parsed = Number((values[fieldKey(durationField)] ?? "").trim());
-    if (Number.isFinite(parsed) && parsed > 0) {
-      nextDurationSec = parsed;
-    }
-  }
-
-  const qualityField =
-    operation.fields.find(
-      (field) =>
-        (field.key === "quality" || field.key === "resolution_tier") &&
-        (field.target === "provider_options" || field.target === "request"),
-    ) ?? null;
-  if (qualityField) {
-    const nextValue = (values[fieldKey(qualityField)] ?? "").trim();
-    if (nextValue) {
-      nextQuality = nextValue;
-    }
-  }
-
-  const resolutionField = findField(operation, "resolution");
-  if (resolutionField) {
-    const fromResolution = normalizeDefaultRatio(values[fieldKey(resolutionField)] ?? "");
-    if (fromResolution) {
-      nextRatio = fromResolution;
-    }
-  }
-
-  const aspectRatioField =
-    operation.fields.find(
-      (field) =>
-        field.key === "aspect_ratio" &&
-        (field.target === "provider_options" || field.target === "request"),
-    ) ?? null;
-  if (aspectRatioField) {
-    const fromAspectRatio = normalizeDefaultRatio(values[fieldKey(aspectRatioField)] ?? "");
-    if (fromAspectRatio) {
-      nextRatio = fromAspectRatio;
-    }
-  }
-
-  const formatField = findField(operation, "output_format");
+  if (!op) return fallback;
+  const val = (f: ProviderOperationField | null) => (f ? (values[fieldKey(f)] ?? "").trim() : "");
+  const durNum = Number(val(findField(op, "duration_sec")));
+  const resRatio = normalizeDefaultRatio(val(findField(op, "resolution")));
+  const aspectRatio = normalizeDefaultRatio(val(findPrefField(op, "aspect_ratio")));
+  const formatField = findField(op, "output_format");
   return {
-    defaultRatio: nextRatio,
-    defaultDurationSec: nextDurationSec,
-    defaultQuality: nextQuality,
-    defaultOutputFormat: formatField
-      ? values[fieldKey(formatField)] ?? fallback.defaultOutputFormat
-      : fallback.defaultOutputFormat,
+    defaultRatio: aspectRatio ?? resRatio ?? fallback.defaultRatio,
+    defaultDurationSec: Number.isFinite(durNum) && durNum > 0 ? durNum : fallback.defaultDurationSec,
+    defaultQuality: val(findPrefField(op, "quality", "resolution_tier")) || fallback.defaultQuality,
+    defaultOutputFormat: formatField ? values[fieldKey(formatField)] ?? fallback.defaultOutputFormat : fallback.defaultOutputFormat,
   };
 }
 
-function resolveGenerationDefaults(
-  settings: AppSettingsState,
-  providerId: string,
-): ProviderGenerationDefaults {
-  const providerDefaults = providerId ? settings.providerDefaults[providerId] : undefined;
+function resolveGenerationDefaults(settings: AppSettingsState, providerId: string): ProviderGenerationDefaults {
+  const pd = providerId ? settings.providerDefaults[providerId] : undefined;
   return {
-    defaultRatio: providerDefaults?.defaultRatio ?? settings.defaultRatio,
-    defaultDurationSec: providerDefaults?.defaultDurationSec ?? settings.defaultDurationSec,
-    defaultQuality: providerDefaults?.defaultQuality ?? settings.defaultQuality,
-    defaultOutputFormat: providerDefaults?.defaultOutputFormat,
+    defaultRatio: pd?.defaultRatio ?? settings.defaultRatio,
+    defaultDurationSec: pd?.defaultDurationSec ?? settings.defaultDurationSec,
+    defaultQuality: pd?.defaultQuality ?? settings.defaultQuality,
+    defaultOutputFormat: pd?.defaultOutputFormat,
   };
 }
 
 function normalizeDefaultRatio(raw: string): "16:9" | "9:16" | null {
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) {
-    return null;
-  }
-  if (normalized.includes("portrait") || normalized.includes("vertical")) {
-    return "9:16";
-  }
-  if (normalized.includes("landscape") || normalized.includes("horizontal")) {
-    return "16:9";
-  }
-  const match = normalized.match(/(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)/);
-  if (!match) {
-    return null;
-  }
-  const left = Number(match[1]);
-  const right = Number(match[2]);
-  if (!Number.isFinite(left) || !Number.isFinite(right) || left <= 0 || right <= 0) {
-    return null;
-  }
-  return left >= right ? "16:9" : "9:16";
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return null;
+  if (norm.includes("portrait") || norm.includes("vertical")) return "9:16";
+  if (norm.includes("landscape") || norm.includes("horizontal")) return "16:9";
+  const parsed = parseDimensionPair(norm);
+  return parsed ? (parsed.width >= parsed.height ? "16:9" : "9:16") : null;
 }
 
-function applyDraft(
-  values: Record<string, string>,
-  operation: ProviderModelOperationInfo,
-  draft: NonNullable<AppSettingsState["pendingReuseDraft"]>,
-): { reusedFileIds: Record<string, string[]>; reusedFileCount: number } {
+function applyDraft(values: Record<string, string>, operation: ProviderModelOperationInfo, draft: NonNullable<AppSettingsState["pendingReuseDraft"]>) {
   const reusedFileIds: Record<string, string[]> = {};
+  const requestMap: Record<string, string | null> = {
+    prompt: draft.prompt, negative_prompt: draft.negativePrompt,
+    duration_sec: draft.durationSec != null ? String(draft.durationSec) : null,
+    resolution: draft.resolution || null, fps: draft.fps != null ? String(draft.fps) : null, seed: draft.seed != null ? String(draft.seed) : null,
+  };
   for (const field of operation.fields) {
     if (!isComposerField(field.target, field.key)) continue;
     const key = fieldKey(field);
     if (field.input_type === "file" || field.input_type === "file_list") {
       if (field.target === "provider_options") {
-        const normalized = normalizeDraftFileIds(
-          draft.providerOptions[field.key],
-          field.input_type === "file",
-        );
-        if (normalized.length) {
-          reusedFileIds[key] = normalized;
-        }
+        const list = normalizeUnknownToStringList(draft.providerOptions[field.key]);
+        const normalized = list.length && field.input_type === "file" ? [list[0]] : list;
+        if (normalized.length) reusedFileIds[key] = normalized;
       }
       continue;
     }
     if (field.target === "request") {
-      if (field.key === "prompt") {
-        values[key] = draft.prompt;
-      } else if (field.key === "negative_prompt") {
-        values[key] = draft.negativePrompt;
-      } else if (field.key === "duration_sec" && draft.durationSec != null) {
-        values[key] = String(draft.durationSec);
-      } else if (field.key === "resolution" && draft.resolution) {
-        values[key] = draft.resolution;
-      } else if (field.key === "fps" && draft.fps != null) {
-        values[key] = String(draft.fps);
-      } else if (field.key === "seed" && draft.seed != null) {
-        values[key] = String(draft.seed);
-      }
-    } else {
-      const optionValue = draft.providerOptions[field.key];
-      if (optionValue == null) {
-        continue;
-      }
-      values[key] = valueToStoredString(optionValue);
+      const mapped = requestMap[field.key];
+      if (mapped != null) values[key] = mapped;
+    } else if (draft.providerOptions[field.key] != null) {
+      values[key] = valueToStoredString(draft.providerOptions[field.key]);
     }
   }
-  return {
-    reusedFileIds,
-    reusedFileCount: Object.values(reusedFileIds).reduce((sum, ids) => sum + ids.length, 0),
-  };
-}
-
-function normalizeDraftFileIds(raw: unknown, single: boolean): string[] {
-  const parsed = normalizeUnknownToStringList(raw);
-  if (!parsed.length) {
-    return [];
-  }
-  if (single) {
-    return [parsed[0]];
-  }
-  return parsed;
+  return { reusedFileIds, reusedFileCount: Object.values(reusedFileIds).reduce((sum, ids) => sum + ids.length, 0) };
 }
 
 function normalizeUnknownToStringList(raw: unknown): string[] {
+  let list: unknown = raw;
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (!trimmed) {
-      return [];
-    }
-    if (trimmed.startsWith("[")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          return parsed
-            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-            .map((item) => item.trim());
-        }
-      } catch {
-        return [];
-      }
-    }
-    return [trimmed];
+    if (!trimmed) return [];
+    if (!trimmed.startsWith("[")) return [trimmed];
+    try { list = JSON.parse(trimmed); } catch { return []; }
   }
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  return raw
-    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    .map((item) => item.trim());
+  return Array.isArray(list) ? list.filter((i): i is string => typeof i === "string" && i.trim().length > 0).map((i) => i.trim()) : [];
 }
 
 function extractDraftImageSourceFileIds(providerOptions: Record<string, unknown>): string[] {
-  return normalizeUnknownToStringList(
-    providerOptions.image_file_ids ?? providerOptions.input_reference_file_ids,
-  );
+  return normalizeUnknownToStringList(providerOptions.image_file_ids ?? providerOptions.input_reference_file_ids);
 }
 
-function resolveSubmitFileState(
-  field: ProviderOperationField,
-  baseState: {
-    files: Record<string, File[]>;
-    reusedFileIds: Record<string, string[]>;
-  },
-  imageState: {
-    sourceFiles: File[];
-    sourceReusedFileIds: string[];
-  } | null,
-): { selectedFiles: File[]; reusableIds: string[] } {
-  if (imageState) {
-    if (field.key === "image_file_ids" || field.key === "input_reference_file_ids") {
-      return {
-        selectedFiles: imageState.sourceFiles,
-        reusableIds: imageState.sourceReusedFileIds,
-      };
-    }
-  }
-  const key = fieldKey(field);
-  return {
-    selectedFiles: baseState.files[key] ?? [],
-    reusableIds: baseState.reusedFileIds[key] ?? [],
-  };
-}
-
-function appendRecentPrompt(input: {
-  text: string;
-  provider: string;
-  model: string;
-  operation: string;
-}, options?: {
-  retentionDays?: number;
-}): void {
-  const retentionDays = normalizeRetentionDays(options?.retentionDays);
-  const current = filterRecentPromptsByRetention(readRecentPrompts(), retentionDays);
-  const normalizedText = input.text.trim();
-  if (!normalizedText) {
-    return;
-  }
-  const deduped = current.filter(
-    (entry) =>
-      !(
-        entry.text === normalizedText &&
-        entry.provider === input.provider &&
-        entry.model === input.model &&
-        entry.operation === input.operation
-      ),
-  );
-  const existing = current.find(
-    (entry) =>
-      entry.text === normalizedText &&
-      entry.provider === input.provider &&
-      entry.model === input.model &&
-      entry.operation === input.operation,
-  );
-  const next: RecentPromptEntry = {
-    text: normalizedText,
-    provider: input.provider,
-    model: input.model,
-    operation: input.operation,
-    usedAt: new Date().toISOString(),
-    pinned: Boolean(existing?.pinned),
-  };
-  const compacted = [next, ...deduped].slice(0, MAX_RECENT_PROMPTS);
-  localStorage.setItem(RECENT_PROMPTS_KEY, JSON.stringify(compacted));
-}
-
-function pruneRecentPrompts(retentionDays: number): void {
-  const current = readRecentPrompts();
-  const filtered = filterRecentPromptsByRetention(current, retentionDays);
-  if (filtered.length === current.length) {
-    return;
-  }
-  localStorage.setItem(RECENT_PROMPTS_KEY, JSON.stringify(filtered));
-}
-
-function filterRecentPromptsByRetention(
-  entries: RecentPromptEntry[],
-  retentionDays: number,
-): RecentPromptEntry[] {
-  const normalizedDays = normalizeRetentionDays(retentionDays);
-  const oldestAllowed = Date.now() - normalizedDays * 24 * 60 * 60 * 1000;
-  return entries.filter((entry) => {
-    const timestamp = Date.parse(entry.usedAt);
-    return Number.isFinite(timestamp) && timestamp >= oldestAllowed;
-  });
-}
-
-function normalizeRetentionDays(input: number | undefined): number {
-  if (!Number.isFinite(input) || input == null) {
-    return 90;
-  }
-  return Math.max(1, Math.floor(input));
-}
-
-function readRecentPrompts(): RecentPromptEntry[] {
-  const raw = localStorage.getItem(RECENT_PROMPTS_KEY);
-  if (!raw) {
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return parsed
-      .map((item) => {
-        if (!item || typeof item !== "object") {
-          return null;
-        }
-        const text = typeof item.text === "string" ? item.text.trim() : "";
-        const provider = typeof item.provider === "string" ? item.provider : "";
-        const model = typeof item.model === "string" ? item.model : "";
-        const operation = typeof item.operation === "string" ? item.operation : "";
-        const usedAt = typeof item.usedAt === "string" ? item.usedAt : "";
-        const pinned = Boolean(item.pinned);
-        if (!text || !provider || !model || !operation || !usedAt) {
-          return null;
-        }
-        return { text, provider, model, operation, usedAt, pinned };
-      })
-      .filter((entry): entry is RecentPromptEntry => entry !== null);
-  } catch {
-    return [];
-  }
+function pickDefaultOperation(model: ProviderModelInfo | null): ProviderModelOperationInfo | null {
+  return model?.operations.find((op) => op.is_default) ?? model?.operations[0] ?? null;
 }
 
 function sceneReferences(subject: SubjectAsset) {
-  return [...subject.references]
-    .sort((left, right) => Number(right.is_primary) - Number(left.is_primary))
-    .slice(0, 3);
+  return [...subject.references].sort((a, b) => Number(b.is_primary) - Number(a.is_primary)).slice(0, 3);
 }
 
 function buildPromptWithSubjects(scenePrompt: string, subjects: SubjectAsset[]): string {
-  const subjectInstructions = subjects.map((subject) => {
-    const details = [subject.description.trim(), ...subject.fixed_traits]
-      .filter(Boolean)
-      .join("; ");
-    return `- ${subject.name} (${subject.kind}): ${details || "preserve the supplied reference identity"}`;
+  const instructions = subjects.map((s) => {
+    const details = [s.description.trim(), ...s.fixed_traits].filter(Boolean).join("; ");
+    return `- ${s.name} (${s.kind}): ${details || "preserve the supplied reference identity"}`;
   });
   return [
     "Keep the following recurring subjects visually consistent with their supplied references:",
-    ...subjectInstructions,
+    ...instructions,
     "Do not transfer identity traits, clothing, colors, or distinctive details between subjects.",
     "Scene request:",
     scenePrompt.trim(),
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        resolve(reader.result);
-      } else {
-        reject(new Error("Failed to encode image"));
-      }
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("Failed to encode image"));
-    reader.readAsDataURL(blob);
-  });
+  ].filter(Boolean).join("\n");
 }
 
 function buildSubjectReferencePrompt(subject: SubjectAsset, role: string): string {
   const identity = [subject.description, ...subject.fixed_traits].filter(Boolean).join("; ");
-  const roleInstructions: Record<string, string> = {
+  const roleMap: Record<string, string> = {
     anchor: "Create a clean, distinctive identity anchor on a plain neutral background, front three-quarter view, full body visible, no text, no character sheet.",
     front: "Create a clean front-view full-body reference on a plain neutral background. Preserve the supplied identity exactly.",
     threeQuarter: "Create a clean three-quarter full-body reference on a plain neutral background. Preserve the supplied identity exactly.",
@@ -4225,13 +2294,11 @@ function buildSubjectReferencePrompt(subject: SubjectAsset, role: string): strin
   return [
     `Subject: ${subject.name} (${subject.kind}).`,
     identity ? `Stable identity traits: ${identity}.` : "Design a recognizable, repeatable visual identity.",
-    roleInstructions[role] ?? roleInstructions.anchor,
+    roleMap[role] ?? roleMap.anchor,
     "Use simple even lighting and avoid props or scenery that obscure the subject.",
   ].join("\n");
 }
 
 function subjectKindLabel(subject: SubjectAsset, isZh: boolean): string {
-  if (subject.kind === "character") return isZh ? "人物" : "Character";
-  if (subject.kind === "object") return isZh ? "物品" : "Object";
-  return isZh ? "场景" : "Location";
+  return subject.kind === "character" ? (isZh ? "人物" : "Character") : subject.kind === "object" ? (isZh ? "物品" : "Object") : (isZh ? "场景" : "Location");
 }
