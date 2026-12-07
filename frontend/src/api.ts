@@ -119,9 +119,11 @@ export const deleteGeneration = (generationId: string, token: string): Promise<v
   request(`/v1/generations/${encodeURIComponent(generationId)}`, { method: "DELETE" }, token);
 
 export async function fetchUploadedFileBinary(
-  fileId: string, token: string,
+  fileId: string, token: string, options?: { width?: number },
 ): Promise<{ blob: Blob; fileName: string | null; contentType: string | null }> {
-  const response = await fetchGateway(`/v1/files/${encodeURIComponent(fileId)}`, {}, token);
+  const width = options?.width && options.width > 0 ? Math.round(options.width) : null;
+  const query = width ? `?w=${width}` : "";
+  const response = await fetchGateway(`/v1/files/${encodeURIComponent(fileId)}${query}`, {}, token);
   const blob = await response.blob();
   return {
     blob,

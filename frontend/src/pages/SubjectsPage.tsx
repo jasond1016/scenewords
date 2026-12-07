@@ -8,7 +8,7 @@ import { UploadedImage } from "../components/UploadedImage";
 import { useI18n } from "../i18n";
 import { useAppSettingsStore } from "../state";
 import type { SubjectAsset, SubjectAssetInput, SubjectKind, SubjectReference, VideoTaskDetail } from "../types";
-import { extractImageOutputs } from "../utils";
+import { extractImageOutputs, toAssetThumbnailUrl } from "../utils";
 
 interface PendingReference { file: File; role: string; isPrimary: boolean; }
 interface EditorDraft { kind: SubjectKind; name: string; description: string; fixedTraits: string; variableTraits: string; }
@@ -402,7 +402,7 @@ function AuthenticatedResultImage({ url, token, alt }: { url: string; token: str
     const controller = new AbortController();
     let objectUrl = "";
     setSource("");
-    fetchResultImage(url, token, controller.signal)
+    fetchResultImage(toAssetThumbnailUrl(url, 512), token, controller.signal)
       .then((res) => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.blob(); })
       .then((blob) => { if (!controller.signal.aborted) { objectUrl = URL.createObjectURL(blob); setSource(objectUrl); } })
       .catch(() => undefined);

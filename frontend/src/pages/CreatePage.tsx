@@ -1497,7 +1497,6 @@ export function CreatePage(props: Props) {
                     else onFieldChanged(promptField, e.target.value);
                     autoResizeTextarea();
                   }}
-                  onInput={autoResizeTextarea}
                 />
               </>
             ) : (

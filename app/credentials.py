@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
+from functools import lru_cache
 import os
 import re
 from typing import Any
@@ -61,17 +63,37 @@ def _credential_variants(secret: str) -> set[str]:
             standard, standard.rstrip("="), urlsafe, urlsafe.rstrip("=")}
 
 
-def _normalize_percent_encoding(value: str) -> str:
-    return re.sub(r"%[0-9a-fA-F]{2}", lambda match: match.group().upper(), value)
+def _escape_variant_pattern(variant: str) -> str:
+    return re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda match: "%" + "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in match.group(1)),
+        re.escape(variant),
+    )
+
+
+@lru_cache(maxsize=128)
+def _compiled_redaction(secrets: tuple[str, ...]) -> tuple[re.Pattern[str], int] | None:
+    variants = sorted(
+        {variant for secret in secrets if secret for variant in _credential_variants(secret)},
+        key=lambda item: (len(item), item),
+        reverse=True,
+    )
+    if not variants:
+        return None
+    min_len = min(len(variant) for variant in variants)
+    patterns = list(dict.fromkeys(_escape_variant_pattern(variant) for variant in variants))
+    return re.compile("|".join(patterns)), min_len
 
 
 def reject_configured_secrets(value: Any, configs: list[ProviderConfig], extra: str | None = None) -> None:
-    variants = {_normalize_percent_encoding(variant) for secret in configured_secrets(configs, extra)
-                for variant in _credential_variants(secret)}
+    compiled = _compiled_redaction(tuple(sorted(configured_secrets(configs, extra))))
+    if compiled is None:
+        return
+    pattern, min_len = compiled
 
     def contains(item: Any) -> bool:
         if isinstance(item, str):
-            return any(variant in _normalize_percent_encoding(item) for variant in variants)
+            return len(item) >= min_len and pattern.search(item) is not None
         if isinstance(item, list):
             return any(contains(child) for child in item)
         if isinstance(item, dict):
@@ -141,18 +163,25 @@ def checkpoint_matches_provider(endpoint: str, config: ProviderConfig) -> bool:
     return bool(query and actual and actual in {_origin(config.base_url or ""), _origin(query)})
 
 
+def redact_credentials(value: Any, secrets: Iterable[str]) -> Any:
+    """Remove literal and common encoded forms across all secrets in one traversal."""
+    compiled = _compiled_redaction(tuple(sorted({secret for secret in secrets if secret})))
+    if compiled is None:
+        return value
+    pattern, min_len = compiled
+
+    def _redact(item: Any) -> Any:
+        if isinstance(item, str):
+            return item if len(item) < min_len else pattern.sub("[redacted]", item)
+        if isinstance(item, list):
+            return [_redact(child) for child in item]
+        if isinstance(item, dict):
+            return {_redact(key): _redact(val) for key, val in item.items()}
+        return item
+
+    return _redact(value)
+
+
 def redact_credential(value: Any, secret: str | None) -> Any:
     """Remove literal and common encoded forms; arbitrary transformations cannot be detected."""
-    if isinstance(value, str):
-        if secret:
-            for variant in sorted(_credential_variants(secret), key=len, reverse=True):
-                pattern = re.sub(r"%([0-9a-fA-F]{2})",
-                                 lambda match: "%" + "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c
-                                                              for c in match.group(1)), re.escape(variant))
-                value = re.sub(pattern, "[redacted]", value)
-        return value
-    if isinstance(value, list):
-        return [redact_credential(item, secret) for item in value]
-    if isinstance(value, dict):
-        return {redact_credential(key, secret): redact_credential(item, secret) for key, item in value.items()}
-    return value
+    return redact_credentials(value, (secret,) if secret else ())

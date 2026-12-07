@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import mimetypes
 import os
@@ -26,16 +28,17 @@ from fastapi.staticfiles import StaticFiles
 from app.capabilities import CapabilityValidationError, apply_operation_defaults_and_validate, build_model_operations
 from app.config import AppConfig, ProviderConfig, load_app_config, load_provider_configs
 from app.credentials import (
-    CredentialBoundaryError, configured_secrets, credential_ref, redact_credential, reject_configured_secrets,
+    CredentialBoundaryError, configured_secrets, credential_ref, redact_credentials, reject_configured_secrets,
     validate_credential_ref, validate_provider_options,
 )
-from app.db import TaskStore
+from app.db import TaskStore, summarize_task_error_payload, summarize_task_result_payload
 from app.pricing import PricingCatalog
 from app.providers import PROVIDER_TYPE_REGISTRY
 from app.providers.base import Provider, ProviderError, string_or_none
 from app.providers.tuzi_image import _validate_official_image_options
 from app.providers.tuzi_image_models import GPT_IMAGE_25_OFFICIAL_MODELS
 from app.routing import RoutingConfig
+from app.thumbnails import generate_thumbnail_sync, quantize_thumb_width
 from app.schemas import (
     AssetType, ImageContext, PricingCatalogResponse, PricingEntryResponse, ProviderCatalogResponse, ProviderInfo,
     ProviderModelInfo, ProviderModelOperationInfo, RetryTaskRequest, SceneCreateInput, SceneDetailResponse,
@@ -59,10 +62,7 @@ LOGGER = logging.getLogger("scenewords.shutdown")
 ASYNCIO_LOGGER = logging.getLogger("scenewords.asyncio")
 MIME_TO_EXTENSION = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 ALLOWED_IMAGE_MIME_TYPES = set(MIME_TO_EXTENSION)
-TASK_SUMMARY_RESULT_KEYS = {
-    "local_video_url", "video_url", "url", "download_url", "local_image_urls", "image_urls", "image_outputs",
-    "thumbnail_url", "local_thumbnail_url", "poster_url", "local_poster_url", "cover_url", "preview_image_url", "first_frame_url",
-}
+IMMUTABLE_CACHE_HEADERS = {"Cache-Control": "private, max-age=31536000, immutable"}
 
 
 def create_app() -> FastAPI:
@@ -110,6 +110,7 @@ def create_app() -> FastAPI:
                 if app.state.shutdown_diagnostics_enabled:
                     _log_pending_asyncio_tasks(context="worker_stop_timeout")
             await http_client.aclose()
+            store.close()
 
     app = FastAPI(title="Video Gateway", version="0.1.0", lifespan=lifespan)
 
@@ -186,19 +187,29 @@ def create_app() -> FastAPI:
         return ProviderCatalogResponse(providers=providers, routing_providers=app.state.routing_config.catalog(provider_configs), max_upload_bytes=app.state.config.max_upload_bytes)
 
     def _build_queue_position_map(asset_type: str | None = None) -> dict[str, int]:
-        active = app.state.store.list_active_tasks(asset_type=asset_type)
-        queue_map = {t["task_id"]: 0 for t in active if t["status"] == "running"}
-        for idx, task in enumerate((t for t in active if t["status"] == "queued"), start=1):
-            queue_map[task["task_id"]] = idx
+        active = app.state.store.list_active_queue_entries(asset_type=asset_type)
+        queue_map: dict[str, int] = {}
+        queued_idx = 1
+        for task_id, task_status in active:
+            if task_status == "running":
+                queue_map[task_id] = 0
+            elif task_status == "queued":
+                queue_map[task_id] = queued_idx
+                queued_idx += 1
         return queue_map
 
-    def _redact_known(value: Any) -> Any:
-        for secret in configured_secrets(list(app.state.provider_configs.values()), app.state.config.bearer_token):
-            value = redact_credential(value, secret)
-        return value
+    def _known_secrets() -> list[str]:
+        return configured_secrets(list(app.state.provider_configs.values()), app.state.config.bearer_token)
 
-    def _public_detail(task: dict[str, Any], **kwargs: Any) -> VideoTaskDetail:
-        return VideoTaskDetail.model_validate(_redact_known(_to_task_detail(task, **kwargs).model_dump()))
+    def _redact_known(value: Any, *, secrets: list[str] | None = None) -> Any:
+        return redact_credentials(value, _known_secrets() if secrets is None else secrets)
+
+    def _public_detail_dict(
+        task: dict[str, Any], *, secrets: list[str] | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        return redact_credentials(
+            _to_task_detail_dict(task, **kwargs), _known_secrets() if secrets is None else secrets
+        )
 
     def _get_typed_task(task_id: str, asset_type: str) -> dict[str, Any]:
         try:
@@ -387,13 +398,14 @@ def create_app() -> FastAPI:
             return await _enqueue_task(_retry_request(task, retry_payload), asset_type=asset_type, allowed_provider_types=allowed, smart_retry=retry_payload.routing_mode == "auto")
 
         @app.post(f"/v1/{asset_type}/tasks/{{task_id}}/cancel", response_model=VideoTaskDetail, operation_id=f"cancel_{asset_type}_task")
-        async def cancel_task(task_id: str, _: None = Depends(require_auth)) -> VideoTaskDetail:
+        async def cancel_task(task_id: str, _: None = Depends(require_auth)) -> Response:
             task = _get_typed_task(task_id, asset_type)
             if task["status"] in {"queued", "running"}:
                 app.state.worker.cancel(task_id)
                 app.state.store.set_canceled(task_id)
                 task = app.state.store.get_task(task_id)
-            return _public_detail(task, queue_map=_build_queue_position_map(asset_type=asset_type))
+            detail = _public_detail_dict(task, queue_map=_build_queue_position_map(asset_type=asset_type))
+            return _json_response(detail)
 
         @app.delete(f"/v1/{asset_type}/tasks/{{task_id}}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response, operation_id=f"delete_{asset_type}_task")
         async def delete_task(task_id: str, _: None = Depends(require_auth)) -> Response:
@@ -404,21 +416,29 @@ def create_app() -> FastAPI:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
 
         @app.get(f"/v1/{asset_type}/tasks", response_model=list[VideoTaskDetail], operation_id=f"list_{asset_type}_tasks")
-        async def list_tasks(limit: int = 20, offset: int = 0, view: Literal["full", "summary"] = "full", _: None = Depends(require_auth)) -> list[VideoTaskDetail]:
-            tasks = app.state.store.list_tasks(limit=min(max(limit, 1), app.state.config.max_recent_tasks), asset_type=asset_type, offset=max(offset, 0))
+        async def list_tasks(limit: int = 20, offset: int = 0, view: Literal["full", "summary"] = "full", _: None = Depends(require_auth)) -> Response:
+            clamped_limit = min(max(limit, 1), app.state.config.max_recent_tasks)
+            clamped_offset = max(offset, 0)
+            tasks = (
+                app.state.store.list_tasks_summary(limit=clamped_limit, asset_type=asset_type, offset=clamped_offset)
+                if view == "summary"
+                else app.state.store.list_tasks(limit=clamped_limit, asset_type=asset_type, offset=clamped_offset)
+            )
             queue_map = _build_queue_position_map(asset_type=asset_type)
-            return [_public_detail(t, queue_map=queue_map, view=view) for t in tasks]
+            secrets = _known_secrets()
+            return _json_response([_public_detail_dict(t, secrets=secrets, queue_map=queue_map, view=view) for t in tasks])
 
         @app.get(f"/v1/{asset_type}/tasks/{{task_id}}", response_model=VideoTaskDetail, operation_id=f"get_{asset_type}_task")
-        async def get_task(task_id: str, _: None = Depends(require_auth)) -> VideoTaskDetail:
-            return _public_detail(_get_typed_task(task_id, asset_type), queue_map=_build_queue_position_map(asset_type=asset_type))
+        async def get_task(task_id: str, _: None = Depends(require_auth)) -> Response:
+            detail = _public_detail_dict(_get_typed_task(task_id, asset_type), queue_map=_build_queue_position_map(asset_type=asset_type))
+            return _json_response(detail)
 
         @app.get(f"/v1/{asset_type}/tasks/{{task_id}}/result", operation_id=f"get_{asset_type}_result")
         async def get_task_result(task_id: str, _: None = Depends(require_auth)) -> dict[str, Any]:
             task = _get_typed_task(task_id, asset_type)
             if task["status"] != "succeeded":
-                raise HTTPException(status_code=409, detail={"status": task["status"], "error": _public_detail(task).error})
-            result = _summarize_task_result_payload(task["result"]) if _has_unsafe_legacy_options(task) else task["result"]
+                raise HTTPException(status_code=409, detail={"status": task["status"], "error": _public_detail_dict(task)["error"]})
+            result = summarize_task_result_payload(task["result"]) if _has_unsafe_legacy_options(task) else task["result"]
             return {"task_id": task_id, "result": _redact_known(result)}
 
     _register_task_routes("video")
@@ -528,16 +548,20 @@ def create_app() -> FastAPI:
         return _store_uploaded_bytes(file_bytes, mime_type=mime_type, original_name=original_name, error_detail="Failed to persist uploaded file")
 
     @app.get("/v1/files/{file_id}")
-    async def get_uploaded_file(file_id: str, _: None = Depends(require_auth)) -> FileResponse:
+    async def get_uploaded_file(file_id: str, w: int | None = None, _: None = Depends(require_auth)) -> FileResponse:
         try:
             record = app.state.store.get_file(file_id)
         except KeyError as error:
             raise HTTPException(status_code=404, detail="File not found") from error
-        app.state.store.touch_file(file_id)
         file_path = app.state.config.upload_dir / record["stored_name"]
         if not file_path.exists():
             raise HTTPException(status_code=404, detail="File content not found on disk")
-        return FileResponse(str(file_path), media_type=record["mime_type"], filename=record["original_name"])
+        if w is not None and w > 0:
+            bucket = quantize_thumb_width(w)
+            thumb_path = app.state.config.upload_dir / ".thumbs" / f"{file_id}_{bucket}.webp"
+            if thumb_path.is_file() or (await asyncio.to_thread(generate_thumbnail_sync, file_path, thumb_path, bucket)) is not None:
+                return FileResponse(str(thumb_path), media_type="image/webp", headers=IMMUTABLE_CACHE_HEADERS)
+        return FileResponse(str(file_path), media_type=record["mime_type"], filename=record["original_name"], headers=IMMUTABLE_CACHE_HEADERS)
 
     def _subject_response(subject: dict[str, Any]) -> SubjectAssetResponse:
         return SubjectAssetResponse(
@@ -613,22 +637,33 @@ def create_app() -> FastAPI:
         return [SceneResponse(**s) for s in app.state.store.list_scenes()]
 
     @app.get("/v1/scenes/{scene_id}", response_model=SceneDetailResponse)
-    async def get_scene(scene_id: str, _: None = Depends(require_auth)) -> SceneDetailResponse:
+    async def get_scene(scene_id: str, view: Literal["full", "summary"] = "summary", _: None = Depends(require_auth)) -> Response:
         try:
             scene = app.state.store.get_scene(scene_id)
-            generations = app.state.store.get_scene_generations(scene_id)
+            generations = app.state.store.get_scene_generations(scene_id, summary=(view == "summary"))
         except KeyError as error:
             raise HTTPException(status_code=404, detail="Scene not found") from error
-        return SceneDetailResponse(
-            **scene,
-            generations=[
-                SceneGenerationResponse(
-                    generation_id=g["generation_id"], asset_type=g["asset_type"], created_at=g["created_at"],
-                    versions=[_public_detail(v) for v in g["versions"]],
-                )
+        secrets = _known_secrets()
+        summarize_error = False if view == "summary" else None
+        payload = {
+            "scene_id": scene["scene_id"],
+            "title": scene["title"],
+            "description": scene["description"],
+            "generation_count": scene["generation_count"],
+            "version_count": scene["version_count"],
+            "created_at": _format_iso_utc(scene["created_at"]),
+            "updated_at": _format_iso_utc(scene["updated_at"]),
+            "generations": [
+                {
+                    "generation_id": g["generation_id"],
+                    "asset_type": g["asset_type"],
+                    "created_at": _format_iso_utc(g["created_at"]),
+                    "versions": [_public_detail_dict(v, secrets=secrets, view=view, summarize_error=summarize_error) for v in g["versions"]],
+                }
                 for g in generations
             ],
-        )
+        }
+        return _json_response(payload)
 
     @app.post("/v1/scenes", response_model=SceneResponse, status_code=201)
     async def create_scene(payload: SceneCreateInput, _: None = Depends(require_auth)) -> SceneResponse:
@@ -651,8 +686,8 @@ def create_app() -> FastAPI:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @app.get("/v1/assets/{task_id}/{filename}")
-    async def get_archived_asset(task_id: str, filename: str, _: None = Depends(require_auth)) -> FileResponse:
-        if Path(filename).name != filename:
+    async def get_archived_asset(task_id: str, filename: str, w: int | None = None, _: None = Depends(require_auth)) -> FileResponse:
+        if Path(filename).name != filename or filename.startswith("."):
             raise HTTPException(status_code=400, detail="Invalid filename")
         archive_root = app.state.config.output_dir / "assets"
         file_path = (archive_root / task_id / filename).resolve()
@@ -662,8 +697,13 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="Invalid asset path") from error
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Archived asset not found")
+        if w is not None and w > 0:
+            bucket = quantize_thumb_width(w)
+            thumb_path = file_path.parent / f".thumb_{file_path.stem}_{bucket}.webp"
+            if thumb_path.is_file() or (await asyncio.to_thread(generate_thumbnail_sync, file_path, thumb_path, bucket)) is not None:
+                return FileResponse(str(thumb_path), media_type="image/webp", headers=IMMUTABLE_CACHE_HEADERS)
         media_type, _ = mimetypes.guess_type(str(file_path))
-        return FileResponse(str(file_path), media_type=media_type or "application/octet-stream", filename=filename)
+        return FileResponse(str(file_path), media_type=media_type or "application/octet-stream", filename=filename, headers=IMMUTABLE_CACHE_HEADERS)
 
     return app
 
@@ -865,6 +905,18 @@ async def _recover_unfinished_tasks_after_restart(app: FastAPI) -> None:
         LOGGER.warning("Recovered unfinished tasks after restart: requeued=%s resumed=%s interrupted=%s", counts["requeued"], counts["resumed"], counts["interrupted"])
 
 
+def _format_iso_utc(value: Any) -> str:
+    if isinstance(value, str):
+        return f"{value[:-6]}Z" if value.endswith("+00:00") else value
+    if isinstance(value, datetime):
+        return f"{value.replace(tzinfo=None).isoformat()}Z" if value.tzinfo == timezone.utc else value.isoformat()
+    return str(value)
+
+
+def _json_response(payload: Any) -> Response:
+    return Response(content=json.dumps(payload, ensure_ascii=False), media_type="application/json")
+
+
 def _task_base_fields(task: dict[str, Any], queue_map: dict[str, int] | None) -> dict[str, Any]:
     return {
         "task_id": task["task_id"], "status": task["status"], "asset_type": task.get("asset_type", "video"),
@@ -880,7 +932,13 @@ def _to_task_response(task: dict[str, Any], *, queue_map: dict[str, int] | None 
     return VideoTaskResponse(**_task_base_fields(task, queue_map))
 
 
-def _to_task_detail(task: dict[str, Any], *, queue_map: dict[str, int] | None = None, view: Literal["full", "summary"] = "full") -> VideoTaskDetail:
+def _to_task_detail_dict(
+    task: dict[str, Any],
+    *,
+    queue_map: dict[str, int] | None = None,
+    view: Literal["full", "summary"] = "full",
+    summarize_error: bool | None = None,
+) -> dict[str, Any]:
     req = task.get("request") or {}
     opts = req.get("provider_options")
     safe_opts: dict[str, Any] = {}
@@ -896,52 +954,73 @@ def _to_task_detail(task: dict[str, Any], *, queue_map: dict[str, int] | None = 
     cost_source = task.get("cost_source")
     cost_source = cost_source if cost_source in {"provider_api", "local_config", "unknown"} else "unknown"
     result_payload, error_payload = task["result"], task["error"]
-    if task.get("asset_type") == "image" and isinstance(result_payload, dict):
+    if (task.get("asset_type") or "video") == "image" and isinstance(result_payload, dict):
         outputs = _image_outputs(result_payload, task["task_id"])
         if outputs or "image_outputs" in result_payload:
             result_payload = {**result_payload, "image_outputs": outputs}
     if view == "summary" or legacy:
-        result_payload = _summarize_task_result_payload(result_payload)
-        error_payload = _summarize_task_error_payload(error_payload)
+        result_payload = summarize_task_result_payload(result_payload)
+    should_summarize_error = (view == "summary") if summarize_error is None else summarize_error
+    if should_summarize_error or legacy:
+        error_payload = summarize_task_error_payload(error_payload)
         if legacy and error_payload:
             error_payload = {"code": "legacy_task_error", "message": "Historical task failed"}
 
-    return VideoTaskDetail(
-        **_task_base_fields(task, queue_map),
-        operation=task.get("operation") or req.get("operation"),
-        image_context=req.get("image_context"),
-        credential_ref=req.get("credential_ref"),
-        routing=opts.get("__routing") if isinstance(opts, dict) and not legacy else None,
-        provider_job_id=task.get("provider_job_id"),
-        provider_status=task.get("provider_status"),
-        provider_query_endpoint=None,
-        prompt=task["prompt"],
-        negative_prompt=req.get("negative_prompt"),
-        duration_sec=req.get("duration_sec"),
-        resolution=req.get("resolution"),
-        fps=req.get("fps"),
-        seed=req.get("seed"),
-        provider_options=safe_opts,
-        subject_bindings=req.get("subject_bindings") or [],
-        estimated_cost=task.get("estimated_cost"),
-        actual_cost=task.get("actual_cost"),
-        currency=task.get("currency"),
-        cost_source=cost_source,  # type: ignore[arg-type]
-        result=result_payload,
-        error=error_payload,
+    raw_context = req.get("image_context")
+    image_context = (
+        {"mode": raw_context.get("mode"), "task_id": raw_context.get("task_id"), "image_index": raw_context.get("image_index", 0)}
+        if isinstance(raw_context, dict) else None
     )
+    raw_bindings = req.get("subject_bindings") or []
+    subject_bindings = [
+        {
+            "subject_id": b["subject_id"],
+            "kind": b["kind"],
+            "name": b["name"],
+            "description": b.get("description", ""),
+            "fixed_traits": b.get("fixed_traits") if isinstance(b.get("fixed_traits"), list) else [],
+            "reference_file_ids": b.get("reference_file_ids") if isinstance(b.get("reference_file_ids"), list) else [],
+        }
+        for b in raw_bindings
+        if isinstance(b, dict)
+    ]
 
-
-def _summarize_task_result_payload(payload: Any) -> dict[str, Any] | None:
-    if not isinstance(payload, dict):
-        return None
-    summarized = {k: payload[k] for k in TASK_SUMMARY_RESULT_KEYS if payload.get(k) is not None}
-    if isinstance(images := payload.get("images"), list):
-        lw = [{k: t for k in ("url", "download_url") if (t := string_or_none(item.get(k)))} for item in images if isinstance(item, dict)]
-        lw = [e for e in lw if e]
-        if lw:
-            summarized["images"] = lw
-    return summarized or None
+    return {
+        "task_id": task["task_id"],
+        "status": task["status"],
+        "asset_type": task.get("asset_type") or "video",
+        "provider": task["provider"],
+        "model": task["model"],
+        "scene_id": task.get("scene_id"),
+        "scene_title": task.get("scene_title"),
+        "generation_id": task.get("generation_id"),
+        "parent_version_id": task.get("parent_task_id"),
+        "version_number": task.get("version_number"),
+        "queue_position": queue_map.get(task["task_id"]) if queue_map is not None else None,
+        "created_at": _format_iso_utc(task["created_at"]),
+        "updated_at": _format_iso_utc(task["updated_at"]),
+        "operation": task.get("operation") or req.get("operation"),
+        "image_context": image_context,
+        "credential_ref": req.get("credential_ref"),
+        "routing": opts.get("__routing") if isinstance(opts, dict) and not legacy else None,
+        "provider_job_id": task.get("provider_job_id"),
+        "provider_status": task.get("provider_status"),
+        "provider_query_endpoint": None,
+        "prompt": task["prompt"],
+        "negative_prompt": req.get("negative_prompt"),
+        "duration_sec": req.get("duration_sec"),
+        "resolution": req.get("resolution"),
+        "fps": req.get("fps"),
+        "seed": req.get("seed"),
+        "provider_options": safe_opts,
+        "subject_bindings": subject_bindings,
+        "estimated_cost": task.get("estimated_cost"),
+        "actual_cost": task.get("actual_cost"),
+        "currency": task.get("currency"),
+        "cost_source": cost_source,
+        "result": result_payload,
+        "error": error_payload,
+    }
 
 
 def _has_unsafe_legacy_options(task: dict[str, Any]) -> bool:
@@ -954,12 +1033,6 @@ def _has_unsafe_legacy_options(task: dict[str, Any]) -> bool:
     except (CredentialBoundaryError, AttributeError, TypeError):
         return True
     return False
-
-
-def _summarize_task_error_payload(payload: Any) -> dict[str, Any] | None:
-    if not isinstance(payload, dict):
-        return None
-    return {k: payload[k] for k in ("code", "message") if payload.get(k) is not None} or None
 
 
 def _clean_string_list(values: list[str]) -> list[str]:

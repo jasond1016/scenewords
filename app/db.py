@@ -16,6 +16,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     estimated_cost REAL, actual_cost REAL, currency TEXT, cost_source TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_summaries (
+    task_id TEXT PRIMARY KEY,
+    result_summary_json TEXT,
+    error_summary_json TEXT
+);
 CREATE TABLE IF NOT EXISTS files (
     file_id TEXT PRIMARY KEY, original_name TEXT NOT NULL, stored_name TEXT NOT NULL,
     mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
@@ -43,11 +48,40 @@ CREATE TABLE IF NOT EXISTS generations (
 );
 """
 
+_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_tasks_asset_created ON tasks(asset_type, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_active_cover ON tasks(asset_type, created_at ASC, task_id, status) WHERE status IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_tasks_scene_created ON tasks(scene_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_scene_image_succeeded ON tasks(scene_id, created_at DESC, task_id DESC) WHERE asset_type = 'image' AND status = 'succeeded';
+CREATE INDEX IF NOT EXISTS idx_tasks_generation ON tasks(generation_id);
+CREATE INDEX IF NOT EXISTS idx_generations_scene_created ON generations(scene_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256, created_at DESC, file_id DESC);
+CREATE INDEX IF NOT EXISTS idx_subject_refs_subject ON subject_references(subject_id, is_primary DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_scenes_updated ON scenes(updated_at ASC);
+"""
+
 _TASK_SELECT = "SELECT t.*, s.title AS scene_title FROM tasks t LEFT JOIN scenes s ON s.scene_id = t.scene_id"
-_SCENE_SELECT = (
-    "SELECT s.*, COUNT(DISTINCT g.generation_id) AS generation_count, COUNT(t.task_id) AS version_count "
-    "FROM scenes s LEFT JOIN generations g ON g.scene_id = s.scene_id LEFT JOIN tasks t ON t.generation_id = g.generation_id"
+_TASK_SUMMARY_SELECT = (
+    "SELECT t.task_id, t.status, t.asset_type, t.provider, t.model, t.operation, "
+    "t.provider_job_id, t.provider_status, t.prompt, t.request_json, "
+    "ts.result_summary_json AS result_json, ts.error_summary_json AS error_json, "
+    "t.estimated_cost, t.actual_cost, t.currency, t.cost_source, "
+    "t.scene_id, s.title AS scene_title, t.generation_id, t.parent_task_id, t.version_number, "
+    "t.created_at, t.updated_at "
+    "FROM tasks t LEFT JOIN scenes s ON s.scene_id = t.scene_id LEFT JOIN task_summaries ts ON ts.task_id = t.task_id"
 )
+_SCENE_SELECT = (
+    "SELECT s.*, "
+    "(SELECT COUNT(*) FROM generations g WHERE g.scene_id = s.scene_id) AS generation_count, "
+    "(SELECT COUNT(*) FROM tasks t JOIN generations g ON g.generation_id = t.generation_id WHERE g.scene_id = s.scene_id) AS version_count "
+    "FROM scenes s"
+)
+TASK_SUMMARY_RESULT_KEYS = {
+    "local_video_url", "video_url", "url", "download_url", "local_image_urls", "image_urls", "image_outputs",
+    "image_thumbnails", "image_dimensions",
+    "thumbnail_url", "local_thumbnail_url", "poster_url", "local_poster_url", "cover_url", "preview_image_url", "first_frame_url",
+}
 _EXTRA_TASK_COLUMNS = {
     "asset_type": "TEXT", "operation": "TEXT", "provider_job_id": "TEXT", "provider_status": "TEXT",
     "provider_query_endpoint": "TEXT", "estimated_cost": "REAL", "actual_cost": "REAL",
@@ -62,7 +96,20 @@ class TaskStore:
         self._connection = sqlite3.connect(str(db_path), check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._lock = threading.Lock()
+        self._configure_connection()
         self._init_schema()
+
+    def _configure_connection(self) -> None:
+        with self._lock:
+            self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute("PRAGMA synchronous=NORMAL")
+            self._connection.execute("PRAGMA busy_timeout=5000")
+            self._connection.execute("PRAGMA temp_store=MEMORY")
+            self._connection.execute("PRAGMA cache_size=-16000")
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
 
     def _exec(self, sql: str, params: tuple[Any, ...] = ()) -> int:
         with self._lock:
@@ -86,6 +133,26 @@ class TaskStore:
                 if col not in existing:
                     self._connection.execute(f"ALTER TABLE tasks ADD COLUMN {col} {typ}")
             self._connection.execute("UPDATE tasks SET asset_type = 'video' WHERE asset_type IS NULL OR asset_type = ''")
+            self._connection.executescript(_INDEX_SQL)
+            missing_rows = self._connection.execute(
+                "SELECT task_id, result_json, error_json FROM tasks "
+                "WHERE (result_json IS NOT NULL OR error_json IS NOT NULL) "
+                "AND NOT EXISTS (SELECT 1 FROM task_summaries ts WHERE ts.task_id = tasks.task_id)"
+            ).fetchall()
+            if missing_rows:
+                summaries: list[tuple[str, str | None, str | None]] = []
+                for row in missing_rows:
+                    res_sum = summarize_task_result_payload(json.loads(row["result_json"])) if row["result_json"] else None
+                    err_sum = summarize_task_error_payload(json.loads(row["error_json"])) if row["error_json"] else None
+                    summaries.append((
+                        row["task_id"],
+                        _dumps(res_sum) if res_sum is not None else None,
+                        _dumps(err_sum) if err_sum is not None else None,
+                    ))
+                self._connection.executemany(
+                    "INSERT OR REPLACE INTO task_summaries (task_id, result_summary_json, error_summary_json) VALUES (?, ?, ?)",
+                    summaries,
+                )
             self._connection.commit()
 
     def create_task(
@@ -143,21 +210,68 @@ class TaskStore:
         self._exec(f"UPDATE tasks SET {', '.join(updates)}, updated_at = ? WHERE task_id = ?", (*params, _now_iso(), task_id))
 
     def set_canceled(self, task_id: str) -> None:
-        self._exec("UPDATE tasks SET status = ?, provider_status = ?, error_json = NULL, updated_at = ? WHERE task_id = ?", ("canceled", "canceled", _now_iso(), task_id))
+        now_iso = _now_iso()
+        with self._lock:
+            cur = self._connection.execute(
+                "UPDATE tasks SET status = ?, provider_status = ?, error_json = NULL, updated_at = ? WHERE task_id = ?",
+                ("canceled", "canceled", now_iso, task_id),
+            )
+            if cur.rowcount:
+                self._connection.execute("UPDATE task_summaries SET error_summary_json = NULL WHERE task_id = ?", (task_id,))
+            self._connection.commit()
 
     def set_result(self, task_id: str, result: dict[str, Any], actual_cost: float | None = None, cost_source: str | None = None) -> None:
-        self._exec(
-            "UPDATE tasks SET status = ?, result_json = ?, error_json = NULL, actual_cost = ?, cost_source = COALESCE(?, cost_source), provider_status = ?, updated_at = ? WHERE task_id = ?",
-            ("succeeded", _dumps(result), actual_cost, cost_source, "succeeded", _now_iso(), task_id),
-        )
+        now_iso = _now_iso()
+        res_sum = summarize_task_result_payload(result)
+        res_sum_json = _dumps(res_sum) if res_sum is not None else None
+        with self._lock:
+            cur = self._connection.execute(
+                "UPDATE tasks SET status = ?, result_json = ?, error_json = NULL, actual_cost = ?, cost_source = COALESCE(?, cost_source), provider_status = ?, updated_at = ? WHERE task_id = ?",
+                ("succeeded", _dumps(result), actual_cost, cost_source, "succeeded", now_iso, task_id),
+            )
+            if cur.rowcount:
+                self._connection.execute(
+                    "INSERT INTO task_summaries (task_id, result_summary_json, error_summary_json) VALUES (?, ?, NULL) "
+                    "ON CONFLICT(task_id) DO UPDATE SET result_summary_json = excluded.result_summary_json, error_summary_json = NULL",
+                    (task_id, res_sum_json),
+                )
+            self._connection.commit()
 
     def update_result_payload(self, task_id: str, result: dict[str, Any]) -> None:
-        if not self._exec("UPDATE tasks SET result_json = ?, updated_at = ? WHERE task_id = ?", (_dumps(result), _now_iso(), task_id)):
-            raise KeyError(task_id)
+        now_iso = _now_iso()
+        res_sum = summarize_task_result_payload(result)
+        res_sum_json = _dumps(res_sum) if res_sum is not None else None
+        with self._lock:
+            cur = self._connection.execute(
+                "UPDATE tasks SET result_json = ?, updated_at = ? WHERE task_id = ?",
+                (_dumps(result), now_iso, task_id),
+            )
+            if not cur.rowcount:
+                raise KeyError(task_id)
+            self._connection.execute(
+                "INSERT INTO task_summaries (task_id, result_summary_json, error_summary_json) VALUES (?, ?, NULL) "
+                "ON CONFLICT(task_id) DO UPDATE SET result_summary_json = excluded.result_summary_json",
+                (task_id, res_sum_json),
+            )
+            self._connection.commit()
 
     def set_error(self, task_id: str, code: str, message: str, raw_error: Any) -> None:
         payload = {"code": code, "message": message, "raw_error": raw_error}
-        self._exec("UPDATE tasks SET status = ?, provider_status = ?, error_json = ?, updated_at = ? WHERE task_id = ?", ("failed", "failed", _dumps(payload), _now_iso(), task_id))
+        err_sum = summarize_task_error_payload(payload)
+        err_sum_json = _dumps(err_sum) if err_sum is not None else None
+        now_iso = _now_iso()
+        with self._lock:
+            cur = self._connection.execute(
+                "UPDATE tasks SET status = ?, provider_status = ?, error_json = ?, updated_at = ? WHERE task_id = ?",
+                ("failed", "failed", _dumps(payload), now_iso, task_id),
+            )
+            if cur.rowcount:
+                self._connection.execute(
+                    "INSERT INTO task_summaries (task_id, result_summary_json, error_summary_json) VALUES (?, NULL, ?) "
+                    "ON CONFLICT(task_id) DO UPDATE SET error_summary_json = excluded.error_summary_json",
+                    (task_id, err_sum_json),
+                )
+            self._connection.commit()
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         row = self._one(f"{_TASK_SELECT} WHERE t.task_id = ?", (task_id,))
@@ -170,6 +284,7 @@ class TaskStore:
             row = self._connection.execute("SELECT task_id, scene_id, generation_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if row is None:
                 raise KeyError(task_id)
+            self._connection.execute("DELETE FROM task_summaries WHERE task_id = ?", (task_id,))
             self._connection.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
             if row["generation_id"] and self._connection.execute("SELECT 1 FROM tasks WHERE generation_id = ? LIMIT 1", (row["generation_id"],)).fetchone() is None:
                 self._connection.execute("DELETE FROM generations WHERE generation_id = ?", (row["generation_id"],))
@@ -178,21 +293,37 @@ class TaskStore:
             self._connection.commit()
 
     def _list_tasks_where(
-        self, where: str, params: tuple[Any, ...], *, order: str, asset_type: str | None, limit: int | None = None, offset: int | None = None,
+        self, where: str, params: tuple[Any, ...], *, order: str, asset_type: str | None,
+        limit: int | None = None, offset: int | None = None, select_sql: str = _TASK_SELECT,
     ) -> list[dict[str, Any]]:
         clauses = [where] if where else []
         args = list(params)
         if asset_type:
-            clauses.append("COALESCE(t.asset_type, 'video') = ?")
+            clauses.append("t.asset_type = ?")
             args.append(asset_type)
-        sql = f"{_TASK_SELECT} {'WHERE ' + ' AND '.join(clauses) if clauses else ''} ORDER BY {order}"
+        sql = f"{select_sql} {'WHERE ' + ' AND '.join(clauses) if clauses else ''} ORDER BY {order}"
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
             args.extend([limit, max(offset or 0, 0)])
         return [_row_to_dict(row) for row in self._all(sql, tuple(args))]
 
     def list_tasks(self, limit: int = 20, asset_type: str | None = None, offset: int = 0) -> list[dict[str, Any]]:
-        return self._list_tasks_where("", (), order="t.created_at DESC", asset_type=asset_type, limit=limit, offset=offset)
+        return self._list_tasks_where("", (), order="t.created_at DESC, t.rowid DESC", asset_type=asset_type, limit=limit, offset=offset)
+
+    def list_tasks_summary(self, limit: int = 20, asset_type: str | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        return self._list_tasks_where(
+            "", (), order="t.created_at DESC, t.rowid DESC", asset_type=asset_type,
+            limit=limit, offset=offset, select_sql=_TASK_SUMMARY_SELECT,
+        )
+
+    def list_active_queue_entries(self, asset_type: str | None = None) -> list[tuple[str, str]]:
+        sql = "SELECT task_id, status FROM tasks WHERE status IN ('queued', 'running')"
+        args: list[Any] = []
+        if asset_type:
+            sql += " AND asset_type = ?"
+            args.append(asset_type)
+        sql += " ORDER BY created_at ASC"
+        return [(row["task_id"], row["status"]) for row in self._all(sql, tuple(args))]
 
     def list_active_tasks(self, asset_type: str | None = None) -> list[dict[str, Any]]:
         return self._list_tasks_where("t.status IN ('queued', 'running')", (), order="t.created_at ASC", asset_type=asset_type)
@@ -246,13 +377,13 @@ class TaskStore:
         return self.get_scene(scene_id)
 
     def get_scene(self, scene_id: str) -> dict[str, Any]:
-        row = self._one(f"{_SCENE_SELECT} WHERE s.scene_id = ? GROUP BY s.scene_id", (scene_id,))
+        row = self._one(f"{_SCENE_SELECT} WHERE s.scene_id = ?", (scene_id,))
         if row is None:
             raise KeyError(scene_id)
         return _scene_row_to_dict(row)
 
     def list_scenes(self) -> list[dict[str, Any]]:
-        return [_scene_row_to_dict(r) for r in self._all(f"{_SCENE_SELECT} GROUP BY s.scene_id ORDER BY s.updated_at DESC")]
+        return [_scene_row_to_dict(r) for r in self._all(f"{_SCENE_SELECT} ORDER BY s.updated_at DESC, s.rowid DESC")]
 
     def create_generation(self, *, generation_id: str, scene_id: str, asset_type: str) -> dict[str, Any]:
         now_iso = _now_iso()
@@ -283,16 +414,28 @@ class TaskStore:
             generation = self._connection.execute("SELECT scene_id FROM generations WHERE generation_id = ?", (generation_id,)).fetchone()
             if generation is None:
                 raise KeyError(generation_id)
+            self._connection.execute("DELETE FROM task_summaries WHERE task_id IN (SELECT task_id FROM tasks WHERE generation_id = ?)", (generation_id,))
             self._connection.execute("DELETE FROM tasks WHERE generation_id = ?", (generation_id,))
             self._connection.execute("DELETE FROM generations WHERE generation_id = ?", (generation_id,))
             self._connection.execute("UPDATE scenes SET updated_at = ? WHERE scene_id = ?", (now_iso, generation["scene_id"]))
             self._connection.commit()
 
-    def get_scene_generations(self, scene_id: str) -> list[dict[str, Any]]:
+    def get_scene_generations(self, scene_id: str, *, summary: bool = False) -> list[dict[str, Any]]:
         scene = self.get_scene(scene_id)
+        task_sql = (
+            "SELECT t.task_id, t.status, t.asset_type, t.provider, t.model, t.operation, "
+            "t.provider_job_id, t.provider_status, t.prompt, t.request_json, "
+            "ts.result_summary_json AS result_json, "
+            "CASE WHEN t.status = 'failed' THEN t.error_json ELSE ts.error_summary_json END AS error_json, "
+            "t.estimated_cost, t.actual_cost, t.currency, t.cost_source, "
+            "t.scene_id, t.generation_id, t.parent_task_id, t.version_number, "
+            "t.created_at, t.updated_at "
+            "FROM tasks t LEFT JOIN task_summaries ts ON ts.task_id = t.task_id "
+            "WHERE t.scene_id = ? ORDER BY t.created_at ASC"
+        ) if summary else "SELECT * FROM tasks WHERE scene_id = ? ORDER BY created_at ASC"
         with self._lock:
             gen_rows = self._connection.execute("SELECT * FROM generations WHERE scene_id = ? ORDER BY created_at ASC", (scene_id,)).fetchall()
-            task_rows = self._connection.execute("SELECT * FROM tasks WHERE scene_id = ? ORDER BY created_at ASC", (scene_id,)).fetchall()
+            task_rows = self._connection.execute(task_sql, (scene_id,)).fetchall()
         by_gen: dict[str, list[dict[str, Any]]] = {}
         for row in task_rows:
             task = _row_to_dict(row)
@@ -363,7 +506,16 @@ class TaskStore:
         return _subject_row_to_dict(row, refs)
 
     def list_subjects(self) -> list[dict[str, Any]]:
-        return [self.get_subject(r["subject_id"]) for r in self._all("SELECT subject_id FROM subjects ORDER BY updated_at DESC")]
+        with self._lock:
+            subjects = self._connection.execute("SELECT * FROM subjects ORDER BY updated_at DESC").fetchall()
+            refs = self._connection.execute(
+                "SELECT sr.*, f.original_name, f.mime_type FROM subject_references sr "
+                "JOIN files f ON f.file_id = sr.file_id ORDER BY sr.is_primary DESC, sr.created_at ASC"
+            ).fetchall()
+        refs_by_subject: dict[str, list[sqlite3.Row]] = {}
+        for ref in refs:
+            refs_by_subject.setdefault(ref["subject_id"], []).append(ref)
+        return [_subject_row_to_dict(row, refs_by_subject.get(row["subject_id"], [])) for row in subjects]
 
     def delete_subject(self, subject_id: str) -> None:
         with self._lock:
@@ -436,6 +588,31 @@ def _now_iso() -> str:
 
 def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def _string_or_none(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    return None
+
+
+def summarize_task_result_payload(payload: Any) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    summarized = {k: payload[k] for k in TASK_SUMMARY_RESULT_KEYS if payload.get(k) is not None}
+    if isinstance(images := payload.get("images"), list):
+        lw = [{k: t for k in ("url", "download_url") if (t := _string_or_none(item.get(k)))} for item in images if isinstance(item, dict)]
+        lw = [e for e in lw if e]
+        if lw:
+            summarized["images"] = lw
+    return summarized or None
+
+
+def summarize_task_error_payload(payload: Any) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    return {k: payload[k] for k in ("code", "message") if payload.get(k) is not None} or None
 
 
 def _as_float(value: Any) -> float | None:

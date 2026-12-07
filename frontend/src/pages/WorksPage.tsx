@@ -8,13 +8,13 @@ import { Dropdown, DropdownOption } from "../components/Dropdown";
 import { EmptyStateWorks } from "../components/Skeletons";
 import { WorkDetailOverlay } from "../components/WorkDetailOverlay";
 import { useI18n, type TranslateFn } from "../i18n";
-import { extractVideoPoster, inferTaskAspectRatio } from "../lightbox";
+import { extractVideoPoster, hasStoredImageDimensions, inferTaskAspectRatio } from "../lightbox";
 import { type TaskActionPayload, runTaskAction } from "../overlayTaskActions";
 import { useAppSettingsStore } from "../state";
 import { useFeedbackTimeout } from "../useActionFeedback";
 import { useEscapeToClose } from "../useMediaOverlay";
 import type { VideoTaskDetail } from "../types";
-import { extractImageUrls } from "../utils";
+import { extractImageThumbnailUrl, extractImageUrls, toAssetThumbnailUrl } from "../utils";
 
 interface Props {
   tasks: VideoTaskDetail[];
@@ -266,10 +266,33 @@ export function WorksPage({ tasks, loading }: Props) {
     });
   };
 
-  const recordRatio = (taskId: string, ratio: number) => {
+  const pendingRatiosRef = useRef<Record<string, number>>({});
+  const ratioRafRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (ratioRafRef.current != null) cancelAnimationFrame(ratioRafRef.current);
+  }, []);
+  const recordRatio = useCallback((taskId: string, ratio: number) => {
     if (!Number.isFinite(ratio) || ratio <= 0) return;
-    setMeasuredRatios((c) => (c[taskId] != null && Math.abs(c[taskId] - ratio) < 0.01 ? c : { ...c, [taskId]: ratio }));
-  };
+    pendingRatiosRef.current[taskId] = ratio;
+    if (ratioRafRef.current != null) return;
+    ratioRafRef.current = requestAnimationFrame(() => {
+      ratioRafRef.current = null;
+      const batch = pendingRatiosRef.current;
+      pendingRatiosRef.current = {};
+      setMeasuredRatios((current) => {
+        let next: Record<string, number> | null = null;
+        for (const [id, r] of Object.entries(batch)) {
+          if (current[id] == null || Math.abs(current[id] - r) >= 0.01) {
+            if (!next) next = { ...current };
+            next[id] = r;
+          }
+        }
+        return next ?? current;
+      });
+    });
+  }, []);
+  const getGridItemKey = useCallback((task: VideoTaskDetail) => task.task_id, []);
+  const getGridItemRatio = useCallback((task: VideoTaskDetail) => measuredRatios[task.task_id] ?? inferTaskAspectRatio(task), [measuredRatios]);
 
   const kindLabels: Record<BrowseFilter, string> = { all: t("works.filter.all"), image: t("works.kindImage"), video: t("works.kindVideo") };
   const projectTriggerLabel = projectFilter === ALL_PROJECTS
@@ -341,14 +364,14 @@ export function WorksPage({ tasks, loading }: Props) {
       </div>
 
       {loading ? <MosaicSkeleton /> : gridTasks.length ? (
-        <JustifiedGrid items={gridTasks} getKey={(task) => task.task_id} getRatio={(task) => measuredRatios[task.task_id] ?? inferTaskAspectRatio(task)}
+        <JustifiedGrid items={gridTasks} getKey={getGridItemKey} getRatio={getGridItemRatio}
           renderItem={(task, width, height, grow) => {
             const inProgress = task.status === "queued" || task.status === "running";
             return (
               <AssetTile key={task.task_id} task={task} width={width} height={height} grow={grow} t={t}
                 ringed={selectMode ? checkedIds.has(task.task_id) : task.task_id === selectedTaskId}
                 selectMode={selectMode && !inProgress} checked={checkedIds.has(task.task_id)}
-                onMeasure={(ratio) => recordRatio(task.task_id, ratio)} cancelDisabled={cancelTileMutation.isPending}
+                onMeasure={hasStoredImageDimensions(task) ? undefined : (ratio) => recordRatio(task.task_id, ratio)} cancelDisabled={cancelTileMutation.isPending}
                 onCancel={() => cancelTileMutation.mutate({ taskId: task.task_id, assetType: task.asset_type, action: "cancel" })}
                 onClick={() => {
                   if (inProgress) return;
@@ -464,13 +487,13 @@ function JustifiedGrid<T>({ items, getKey, getRatio, renderItem }: {
 
 function AssetTile({ task, width, height, grow, t, ringed, selectMode, checked, onClick, onMeasure, onCancel, cancelDisabled }: {
   task: VideoTaskDetail; width: number; height: number; grow: boolean; t: TranslateFn; ringed: boolean;
-  selectMode: boolean; checked: boolean; onClick: () => void; onMeasure: (ratio: number) => void; onCancel: () => void; cancelDisabled: boolean;
+  selectMode: boolean; checked: boolean; onClick: () => void; onMeasure?: (ratio: number) => void; onCancel: () => void; cancelDisabled: boolean;
 }) {
   const [hasError, setHasError] = useState(false);
   const inProgress = task.status === "queued" || task.status === "running";
   const isVideo = task.asset_type === "video";
-  const thumb = extractImageUrls(task)[0] ?? null;
-  const poster = isVideo ? extractVideoPoster(task) ?? thumb : thumb;
+  const rawPoster = isVideo ? (extractVideoPoster(task) ?? extractImageUrls(task)[0] ?? null) : null;
+  const poster = isVideo ? (rawPoster ? toAssetThumbnailUrl(rawPoster, 512) : null) : extractImageThumbnailUrl(task, 0, 512);
 
   let content: ReactNode;
   if (inProgress) {
@@ -486,7 +509,7 @@ function AssetTile({ task, width, height, grow, t, ringed, selectMode, checked, 
     content = <div className="asset-tile-state bg-[var(--c-error-bg)] text-[var(--c-error-text)]"><WarningCircle size={18} /><span>{t("works.generationFailed")}</span></div>;
   } else if (poster && !hasError) {
     content = <img src={poster} alt={task.prompt?.slice(0, 80) || task.task_id} loading="lazy" decoding="async" draggable={false}
-      onLoad={(e) => { const img = e.currentTarget; if (img.naturalWidth && img.naturalHeight) onMeasure(img.naturalWidth / img.naturalHeight); }}
+      onLoad={onMeasure ? (e) => { const img = e.currentTarget; if (img.naturalWidth && img.naturalHeight) onMeasure(img.naturalWidth / img.naturalHeight); } : undefined}
       onError={() => setHasError(true)} />;
   } else if (isVideo) {
     content = <div className="asset-tile-state"><Play size={18} weight="fill" /><span>{t("works.kindVideo")}</span></div>;

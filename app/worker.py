@@ -16,12 +16,13 @@ from PIL import Image
 from app.config import ProviderConfig
 from app.credentials import (
     CredentialBoundaryError, checkpoint_matches_provider, configured_secrets, credential_ref,
-    provider_query_url, redact_credential, reject_configured_secrets, resolve_credential, validate_provider_options,
+    provider_query_url, redact_credentials, reject_configured_secrets, resolve_credential, validate_provider_options,
 )
 from app.db import TaskStore
 from app.providers import PROVIDER_TYPE_REGISTRY
 from app.providers.base import Provider, ProviderError, string_or_none
 from app.schemas import VideoGenerationRequest
+from app.thumbnails import generate_thumbnail_sync
 
 ARCHIVE_LOGGER = logging.getLogger("uvicorn.error")
 
@@ -146,9 +147,9 @@ class TaskWorker:
         snapshot_validated = False
 
         def redact_known(value: Any) -> Any:
-            for item in configured_secrets(list(self.provider_configs.values()), self.gateway_bearer_token):
-                value = redact_credential(value, item)
-            return value
+            return redact_credentials(
+                value, configured_secrets(list(self.provider_configs.values()), self.gateway_bearer_token)
+            )
 
         def _report_provider_progress(payload: dict[str, Any]) -> None:
             nonlocal accepted
@@ -315,6 +316,8 @@ async def _archive_result_assets(*, task_id: str, asset_type: Any, result: dict[
         sources = ordered if ordered and set(remote_urls) == ordered_urls else (
             [{"url": url} for url in remote_urls] + [{"b64_json": data} for data in _extract_base64_images(archived)]
         )
+        image_thumbnails: dict[str, str] = {}
+        image_dimensions: dict[str, dict[str, int]] = {}
         output_format = str(archived.get("output_format") or "png").lower()
         for index, source in enumerate(sources):
             if source_url := string_or_none(source.get("url")):
@@ -325,10 +328,20 @@ async def _archive_result_assets(*, task_id: str, asset_type: Any, result: dict[
             image_outputs.append({"index": index, "url": source_url, "local_url": local_url})
             if local_url:
                 local_image_urls.append(local_url)
+                archive_path = provider.app_config.output_dir / "assets" / task_id / local_url.rsplit("/", 1)[-1]
+                thumb_path = archive_path.parent / f"thumb_{index + 1}.webp"
+                if (dims := await asyncio.to_thread(generate_thumbnail_sync, archive_path, thumb_path, 512)) is not None:
+                    image_thumbnails[str(index)] = f"/v1/assets/{task_id}/{thumb_path.name}"
+                    image_dimensions[str(index)] = {"width": dims[0], "height": dims[1]}
         archived["image_outputs"] = image_outputs
         if local_image_urls:
             archived["local_image_urls"] = local_image_urls
+        if image_thumbnails:
+            archived["image_thumbnails"] = image_thumbnails
+        if image_dimensions:
+            archived["image_dimensions"] = image_dimensions
         _annotate_image_resolution(task_id=task_id, result=archived, output_dir=provider.app_config.output_dir)
+        _strip_archived_base64(archived)
         return archived
 
     source_video_url = next((url for k in ("video_url", "url", "download_url") if (url := string_or_none(archived.get(k)))), None)
@@ -343,7 +356,14 @@ async def _archive_result_assets(*, task_id: str, asset_type: Any, result: dict[
 def _annotate_image_resolution(*, task_id: str, result: dict[str, Any], output_dir: Path) -> None:
     if (requested := _parse_image_size(result.get("requested_size"))) is None:
         return
-    actual = _read_first_archived_image_size(task_id, result.get("local_image_urls"), output_dir) or _find_reported_image_size(result.get("raw_response"))
+    dims = result.get("image_dimensions")
+    first_dim = dims.get("0") if isinstance(dims, dict) else None
+    cached_size = (
+        (first_dim["width"], first_dim["height"])
+        if isinstance(first_dim, dict) and isinstance(first_dim.get("width"), int) and isinstance(first_dim.get("height"), int)
+        else None
+    )
+    actual = cached_size or _read_first_archived_image_size(task_id, result.get("local_image_urls"), output_dir) or _find_reported_image_size(result.get("raw_response"))
     result["resolution_validation"] = {
         "requested": f"{requested[0]}x{requested[1]}",
         "actual": f"{actual[0]}x{actual[1]}" if actual else None,
@@ -460,6 +480,30 @@ def _extract_image_urls(result: dict[str, Any], fallback_keys: tuple[str, ...] =
 def _extract_base64_images(result: dict[str, Any]) -> list[str]:
     images = result.get("images")
     return [text for item in images if isinstance(item, dict) and (text := string_or_none(item.get("b64_json")))] if isinstance(images, list) else []
+
+
+def _strip_b64_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _strip_b64_json(v) for k, v in value.items() if k != "b64_json"}
+    if isinstance(value, list):
+        return [_strip_b64_json(item) for item in value]
+    return value
+
+
+def _strip_archived_base64(archived: dict[str, Any]) -> None:
+    if isinstance(archived.get("images"), list):
+        cleaned_images = [
+            cleaned
+            for item in archived["images"]
+            for cleaned in (_strip_b64_json(item),)
+            if not isinstance(cleaned, dict) or cleaned
+        ]
+        if cleaned_images:
+            archived["images"] = cleaned_images
+        else:
+            archived.pop("images", None)
+    if "raw_response" in archived:
+        archived["raw_response"] = _strip_b64_json(archived["raw_response"])
 
 
 def _archive_base64_image(*, task_id: str, encoded: str, output_format: str, output_dir: Path, index: int) -> str | None:

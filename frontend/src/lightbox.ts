@@ -145,7 +145,25 @@ export function extractVideoPoster(task: VideoTaskDetail): string | null {
   return null;
 }
 
+export function hasStoredImageDimensions(task: VideoTaskDetail): boolean {
+  const dims = (task.result as Record<string, unknown> | null)?.image_dimensions;
+  const first = dims && typeof dims === "object" && !Array.isArray(dims) ? (dims as Record<string, unknown>)["0"] : null;
+  if (!first || typeof first !== "object" || Array.isArray(first)) return false;
+  const w = (first as { width?: unknown }).width;
+  const h = (first as { height?: unknown }).height;
+  return typeof w === "number" && typeof h === "number" && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0;
+}
+
 export function inferTaskAspectRatio(task: VideoTaskDetail, fallback = task.asset_type === "video" ? 16 / 9 : 4 / 3): number {
+  const dims = (task.result as Record<string, unknown> | null)?.image_dimensions;
+  const first = dims && typeof dims === "object" && !Array.isArray(dims) ? (dims as Record<string, unknown>)["0"] : null;
+  if (first && typeof first === "object" && !Array.isArray(first)) {
+    const w = (first as { width?: unknown }).width;
+    const h = (first as { height?: unknown }).height;
+    if (typeof w === "number" && typeof h === "number" && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return w / h;
+    }
+  }
   const opts = task.provider_options ?? {};
   const w = readProviderNumber(opts, "width");
   const h = readProviderNumber(opts, "height");

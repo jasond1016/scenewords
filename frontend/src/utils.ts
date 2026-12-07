@@ -91,6 +91,30 @@ export function extractVideoUrl(task: VideoTaskDetail): string | null {
   return null;
 }
 
+export function toAssetThumbnailUrl(url: string, width: 256 | 512 | 1024 = 512): string {
+  if (!url.startsWith("/v1/assets/")) return url;
+  const [pathPart, queryPart] = url.split("?", 2);
+  if (/\/thumb_\d+\.webp$/i.test(pathPart) || pathPart.toLowerCase().endsWith(".svg")) return url;
+  if (queryPart && new URLSearchParams(queryPart).has("w")) return url;
+  return queryPart ? `${pathPart}?${queryPart}&w=${width}` : `${pathPart}?w=${width}`;
+}
+
+export function extractImageThumbnailUrl(
+  task: VideoTaskDetail,
+  imageIndex = 0,
+  width: 256 | 512 | 1024 = 512,
+): string | null {
+  const result = task.result as Record<string, unknown> | null;
+  const thumbs = result?.image_thumbnails;
+  if (thumbs && typeof thumbs === "object" && !Array.isArray(thumbs)) {
+    const precomputed = (thumbs as Record<string, unknown>)[String(imageIndex)];
+    if (typeof precomputed === "string" && precomputed.trim()) return precomputed.trim();
+  }
+  const outputs = extractImageOutputs(task);
+  const target = outputs.find((item) => item.index === imageIndex) ?? outputs[0];
+  return target ? toAssetThumbnailUrl(target.url, width) : null;
+}
+
 export const extractImageUrls = (task: VideoTaskDetail): string[] =>
   extractImageOutputs(task).map((output) => output.url);
 

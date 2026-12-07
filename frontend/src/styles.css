@@ -699,7 +699,7 @@ select.input-base {
 
 /* ── Works Mosaic & Selection ── */
 .asset-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-bottom: 16px; & > .search-field { flex: 1 0 min(100%, 12rem); } }
-.asset-row { display: flex; gap: 8px; margin-bottom: 8px; &:has(.asset-tile-state) { min-height: calc(7rem + var(--control-target)); } }
+.asset-row { display: flex; gap: 8px; margin-bottom: 8px; content-visibility: auto; contain-intrinsic-size: auto 230px; &:has(.asset-tile-state) { min-height: calc(7rem + var(--control-target)); } }
 .asset-tile { position: relative; flex: 0 0 auto; padding: 0; border: none; border-radius: var(--radius-xs); background: var(--c-surface-inset); cursor: pointer; overflow: visible; &:hover .asset-tile-media img { transform: scale(1.015); } }
 .asset-tile-media {
   position: absolute; inset: 0; overflow: hidden; border-radius: var(--radius-xs);

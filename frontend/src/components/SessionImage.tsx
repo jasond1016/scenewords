@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useI18n } from "../i18n";
 import { inferTaskAspectRatio } from "../lightbox";
 import type { VideoTaskDetail } from "../types";
+import { toAssetThumbnailUrl } from "../utils";
 
 interface Props {
   task: VideoTaskDetail;
@@ -56,7 +57,7 @@ export function SessionImage({ task, src, statusLabel, onOpen, onLoad }: Props) 
           onClick={onOpen}
         >
           <img
-            src={mediaUrl}
+            src={toAssetThumbnailUrl(mediaUrl, 1024)}
             alt=""
             loading="lazy"
             onLoad={() => {

@@ -5,6 +5,7 @@ import { fetchTaskCostSummary } from "../api";
 import { useI18n } from "../i18n";
 import { PERSISTED_DEFAULTS, useAppSettingsStore, type LanguagePreference } from "../state";
 import { clearComposerDrafts } from "../composerDrafts";
+import { clearUploadedImageCache } from "../components/UploadedImage";
 import { FIELD_STORAGE_PREFIX, SESSION_STORAGE_KEY, formatCostAmount } from "../utils";
 import type { ProviderInfo, RetryMode } from "../types";
 
@@ -52,6 +53,7 @@ export function SettingsPage({ providers }: Props) {
     if (!window.confirm(t("settings.clearLocalCacheConfirm"))) return;
     try {
       await clearComposerDrafts();
+      clearUploadedImageCache();
       clearSceneWordsCache();
       setCacheRevision((c) => c + 1);
       setHint(t("settings.clearedLocalCache"));
